@@ -26,7 +26,7 @@ By default Rt follows a Gaussian process (Matérn 3/2 kernel, Hilbert space appr
 ## What the model does
 - **Renewal equation**: infections follow from past infections, Rt and the generation time.
 
-- **Rt prior**: a Gaussian process, a random walk or breakpoints. Back-calculation without an Rt model is not available yet ([#35](https://github.com/sbfnk/EpiNow2.jl/issues/35)).
+- **Rt prior**: a Gaussian process, a random walk, breakpoints, or none (back-calculation).
 
 - **Delays**: one or more delay distributions, fixed or with uncertain parameters, map infections to reports.
 

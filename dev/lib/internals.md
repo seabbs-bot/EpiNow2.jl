@@ -47,6 +47,7 @@ Documentation for `EpiNow2`'s internal interface.
 - [`EpiNow2._r_bridge_convert_samples_df`](#EpiNow2._r_bridge_convert_samples_df)
 - [`EpiNow2._r_bridge_get_secondary_samples`](#EpiNow2._r_bridge_get_secondary_samples)
 - [`EpiNow2._renewal_negbin_loglik`](#EpiNow2._renewal_negbin_loglik)
+- [`EpiNow2._shifted_cases`](#EpiNow2._shifted_cases)
 - [`EpiNow2._show_tree`](#EpiNow2._show_tree)
 - [`EpiNow2._summarise_gq`](#EpiNow2._summarise_gq)
 - [`EpiNow2._summarise_gq_predictive`](#EpiNow2._summarise_gq_predictive)
@@ -391,6 +392,14 @@ _renewal_negbin_loglik(log_R, initial_infections, gt_pmf, delay_pmf,
 
 Negative binomial log likelihood of the first `n` cases, with means from the renewal equation with Rt `exp.(_log_rt(log_R))`, the delay convolution and a per-day `multiplier` (day of week, fraction observed, truncation): the same as composing `renewal_infections`, `convolve` and `_negbin2_loglik`.
 
+EpiNow2._shifted_cases
+
+```julia
+_shifted_cases(confirm, shift, window, horizon)
+```
+
+Reported cases moved earlier by `shift` days, smoothed over `window` days and extended by a log-linear fit, following R's `create_shifted_cases()`. Returns values for the `shift` seeding days, the observations and `horizon` forecast days.
+
 EpiNow2._show_tree
 
 Print a delay distribution in R's indented tree format.
@@ -507,7 +516,7 @@ EpiNow2.discretise_ad
 discretise_ad(d::Distribution, max_val::Int)
 ```
 
-Discretise a continuous distribution into a PMF over delays `0:max_val` using double interval censoring, normalised to sum to one. AD-compatible for use inside Turing `@model` functions.
+Discretise a continuous distribution into a PMF over delays `0:(max_val - 1)` using double interval censoring, normalised to sum to one. AD-compatible for use inside Turing `@model` functions.
 
 Gamma and lognormal delays have closed-form methods. Other distributions go through CensoredDistributions.jl.
 

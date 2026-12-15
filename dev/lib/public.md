@@ -240,7 +240,8 @@ model.
   `Distribution`, e.g. `(μ, σ) -> LogNormal(μ, σ)`.
 - `param_priors`: prior distributions on the parameters, in the order
   `constructor` takes them.
-- `max`: maximum delay in days used when discretising.
+- `max`: number of delays covered when discretising (delays `0` to
+  `max - 1`).
 
 # Examples
 
@@ -283,18 +284,15 @@ bp[13:17, :]
     backcalc_opts(; prior = bc_infections, prior_window = 14, rt_window = 1)
 
 Back-calculation options, used when infections are deconvolved without an
-Rt model (`rt_opts(use_rt = false)`). Back-calculation is not available yet:
-fitting with `use_rt = false` throws an error until it matches R EpiNow2.
+Rt model (`rt_opts(use_rt = false)`).
 
 # Keyword Arguments
 - `prior`: the prior used when deconvolving, a [`BackcalcPrior`](@ref):
   `bc_infections` (default), `bc_none` or `bc_growth_rate`.
 - `prior_window`: the centred smoothing window, in days, for the
-  delay-shifted reports used as a prior (default 14). Kept for parity with
-  R; the Julia model does not yet smooth the prior.
+  delay-shifted reports used as a prior (default 14).
 - `rt_window`: the size of the centred rolling average used when
-  calculating Rt from the back-calculated infections (default 1). Kept for
-  parity with R; the Julia model does not yet apply it.
+  calculating Rt from the back-calculated infections (default 1).
 
 # Returns
 A `BackcalcOpts` object.
@@ -364,8 +362,8 @@ the data, to quantify the uncertainty in its parameters.
 
 # Keyword Arguments
 - `family`: the distribution to fit, `:lognormal` (default) or `:gamma`.
-- `max_delay`: maximum delay in days, also used as the maximum of the
-  returned distribution (default 30).
+- `max_delay`: delays up to and including this are fitted (default 30). The
+  returned distribution covers `0` to `max_delay`.
 - `n_bootstraps`: number of bootstrap resamples (default 100).
 
 # Returns
@@ -578,8 +576,8 @@ The PMF is 0-indexed: `pmf[1]` = P(delay = 0), `pmf[2]` = P(delay = 1), etc.
 - `d`: the delay distribution to discretise.
 
 # Keyword Arguments
-- `max`: maximum delay in days. If `nothing` (default), it is the
-  `1 - cdf_cutoff` quantile of `d`, rounded up.
+- `max`: number of delays covered (delays 0 to `max - 1`). If `nothing`
+  (default), it is the `1 - cdf_cutoff` quantile of `d`, rounded up.
 - `cdf_cutoff`: tail probability dropped when `max` is not given (default
   0.001).
 
@@ -730,9 +728,9 @@ fit.fitted
                         verbose)
 
 Estimate infections, the time-varying reproduction number and the growth
-rate from reported cases, using a renewal equation with delays from
-infection to report, an observation model and an approximate Gaussian
-process prior.
+rate from reported cases, using a renewal equation (or back-calculation)
+with delays from infection to report, an observation model and an
+approximate Gaussian process prior.
 
 # Arguments
 - `data`: a `DataFrame` with `:date` and `:confirm` columns. Optional columns
@@ -795,7 +793,7 @@ them and the fraction of primary observations that lead to secondary ones.
   (default: incidence).
 - `delays`: prior on the delay from primary to secondary observation, from
   [`delay_opts`](@ref) (default: a lognormal with meanlog 2.5 and sdlog
-  0.47).
+  0.47). Uncertain parameters are sampled with the rest of the model.
 - `obs`: observation model options from [`obs_opts`](@ref).
 - `inference`: inference options from [`inference_opts`](@ref).
 - `burn_in`: number of initial days left out of the likelihood, while the
@@ -1013,8 +1011,9 @@ added.
 # Keyword Arguments
 - `generation_time`: generation time options from [`gt_opts`](@ref)
   (default: a lognormal with meanlog 1.6 and sdlog 0.5). Use the options the
-  model was fitted with.
+  model was fitted with. Uncertain parameters take their prior means.
 - `delays`: delay options from [`delay_opts`](@ref) (default: no delay).
+  Uncertain parameters take their prior means.
 - `CrIs`: credible intervals to summarise (default `[0.2, 0.5, 0.9]`).
 
 # Returns
@@ -1074,7 +1073,8 @@ Forecast secondary observations by applying the fraction estimated by
 # Keyword Arguments
 - `delays`: delay from primary to secondary observation, from
   [`delay_opts`](@ref) (default: a lognormal with meanlog 2.5 and sdlog
-  0.47). Use the delay the secondary model was fitted with.
+  0.47). Uncertain parameters take their prior means. Use the delay the
+  secondary model was fitted with.
 - `secondary`: the secondary model, from [`secondary_opts`](@ref) (default:
   incidence).
 - `CrIs`: credible intervals to summarise (default `[0.2, 0.5, 0.9]`).
@@ -1821,8 +1821,7 @@ Time-varying reproduction number options.
   distribution with mean 1 and standard deviation 1.
 - `use_rt`: should Rt be used to generate infections and hence reported
   cases (default `true`)? `false` selects back-calculation (see
-  [`backcalc_opts`](@ref)), which is not available yet and throws an error
-  until it matches R EpiNow2.
+  [`backcalc_opts`](@ref)).
 - `rw`: step size of a random walk on Rt in days; 0 (default) means no random
   walk, 7 a weekly random walk. The random walk is combined with the Gaussian
   process unless `gp = nothing` is passed to the estimation function, as in
@@ -1920,7 +1919,8 @@ the observation model. No inference is done.
 # Keyword Arguments
 - `generation_time`: generation time options from [`gt_opts`](@ref)
   (default: a lognormal with meanlog 1.6 and sdlog 0.5).
-- `delays`: delay options from [`delay_opts`](@ref) (default: no delay).
+- `delays`: delay options from [`delay_opts`](@ref) (default: no delay). The
+  parameters must be fixed.
 - `obs`: observation model options from [`obs_opts`](@ref) (default:
   Poisson). With `negbin`, the overdispersion `phi` is fixed at 5.
 - `initial_infections`: number of infections on the last seeding day
@@ -1957,7 +1957,7 @@ of [`estimate_secondary`](@ref) with fixed parameters.
 # Keyword Arguments
 - `delays`: delay from primary to secondary observation, from
   [`delay_opts`](@ref) (default: a lognormal with meanlog 2.5 and sdlog
-  0.47).
+  0.47). The parameters must be fixed.
 - `obs`: observation model options from [`obs_opts`](@ref). Secondary
   observations are currently always drawn from a Poisson distribution.
 - `secondary`: the secondary model, from [`secondary_opts`](@ref) (default:
