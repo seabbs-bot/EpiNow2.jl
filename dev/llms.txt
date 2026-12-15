@@ -1,0 +1,41 @@
+# EpiNow2.jl
+
+> **Estimate real-time case counts and time-varying epidemiological parameters.**
+
+Base URL: https://sbfnk.github.io/EpiNow2.jl/dev/
+
+Repository: https://github.com/sbfnk/EpiNow2.jl. Load only the individual `.md` pages needed for your task, or query live installed docstrings with `@doc EpiNow2.<symbol>`.
+
+### Public API
+
+Full signatures and docstrings live in [Public API](lib/public.md) or via `@doc EpiNow2.<symbol>`.
+
+Public symbols (81): `AutoForwardDiff`, `AutoMooncake`, `AutoReverseDiff`, `BackcalcPrior`, `CompositeDelay`, `DelayDistribution`, `ForecastMode`, `GPKernel`, `GPTarget`, `InferenceSampler`, `NonParametricDist`, `ObsFamily`, `PopPeriod`, `R_to_growth`, `SecondaryType`, `UncertainDistribution`, `add_breakpoints`, `backcalc_opts`, `bc_growth_rate`, `bc_infections`, `bc_none`, `bootstrapped_dist_fit`, `calc_CrI`, `calc_CrIs`, `calc_summary_measures`, `calc_summary_stats`, `convert_to_logmean`, `convert_to_logsd`, `convolve_pmfs`, `delay_opts`, `discretise`, `epinow`, `estimate`, `estimate_dist`, `estimate_infections`, `estimate_secondary`, `estimate_truncation`, `example_confirmed`, `example_generation_time`, `example_incubation_period`, `example_reporting_delay`, `fill_missing`, `filter_leading_zeros`, `forecast_infections`, `forecast_opts`, `forecast_secondary`, `get_imputed_reports`, `get_parameters`, `get_predictions`, `get_regional_results`, `get_samples`, `gp_R0`, `gp_Rt`, `gp_opts`, `growth_to_R`, `gt_opts`, `incidence`, `inference_opts`, `latest`, `map_prob_change`, `matern`, `negbin`, `nuts`, `obs_opts`, `opts_list`, `periodic`, `plot_summary`, `poisson`, `pop_all`, `pop_forecast`, `prevalence`, `prob_decrease`, `project`, `regional_epinow`, `report_plots`, `rt_opts`, `se`, `secondary_opts`, `simulate_infections`, `simulate_secondary`, `trunc_opts`.
+
+## Overview
+
+- [Home](index.md): **Estimate real-time case counts and time-varying epidemiological parameters.**
+- [Release notes](release-notes.md): Every release of this package is published as a GitHub release.
+
+## Tutorials
+
+- [Overview](getting-started/index.md): EpiNow2.jl estimates the time-varying reproduction number, infections and short-term forecasts from a time series of reported cases.
+- [Estimating Rt and forecasting](getting-started/tutorials/estimate-infections-workflow.md): This tutorial demonstrates the typical workflow for estimating reproduction numbers and performing short-term forecasts using EpiNow2.jl.
+- [Multiple data streams](getting-started/tutorials/secondary.md): This tutorial demonstrates how to use EpiNow2.jl to forecast multiple epidemiological outcomes — for example, cases and hospitalisations — by combining `estimate_infections()` with `estimate_secondary()`.
+
+## Reference
+
+- [Public API](lib/public.md): Full public API reference for EpiNow2.jl.
+- [Internal API](lib/internals.md): Internal implementation documentation for EpiNow2.jl.
+- [CairoMakie](extensions/cairo-makie.md): `EpiNow2CairoMakieExt` is loaded automatically when CairoMakie is available alongside EpiNow2.
+
+## Benchmarks
+
+- [AD comparison](benchmarks/ad-comparison.md): _This tutorial is not yet available._
+
+## Development
+
+- [Overview](developer/index.md): This page is for anyone working on `EpiNow2` itself.
+- [Contributing](developer/contributing.md): This page is for anyone opening an issue or pull request on `EpiNow2`.
+- [Release process](developer/release-process.md): This page is for maintainers releasing a new version of `EpiNow2`.
+
