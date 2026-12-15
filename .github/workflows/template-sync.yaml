@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   sync:
-    uses: EpiAware/.github/.github/workflows/template-sync.yml@b29a7aeab5f1b5f82202e21a9e26715b304ffffb
+    uses: EpiAware/.github/.github/workflows/template-sync.yml@c6557dcbd37ea599187affbaa9c2a37c0615551f
     with:
       org: 'sbfnk'
       ad: true
