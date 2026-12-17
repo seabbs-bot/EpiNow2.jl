@@ -45,7 +45,7 @@ using Mooncake: Mooncake
 using PrecompileTools: @compile_workload, @setup_workload
 using Random: Random
 using ReverseDiff: ReverseDiff
-using SpecialFunctions: besseli, digamma, erfc, loggamma
+using SpecialFunctions: besseli, digamma, loggamma
 using Statistics: Statistics, mean, median, quantile, std
 using Turing: Turing, @model, @varname, InitFromParams, InitFromPrior,
     MCMCThreads, NUTS, filldist

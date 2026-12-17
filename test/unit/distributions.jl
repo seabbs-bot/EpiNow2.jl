@@ -276,7 +276,7 @@ end
     function gamma_pmf(a, θ, max)
         G(s) = s <= 0 ? 0.0 : s * cdf(Gamma(a, θ), s) - a * θ * cdf(Gamma(a + 1, θ), s)
         Fpc(t) = G(t) - G(t - 1)
-        p = [Fpc(k + 1) - Fpc(k) for k in 0:max]
+        p = [Fpc(k + 1) - Fpc(k) for k in 0:(max - 1)]
         return p ./ sum(p)
     end
 
