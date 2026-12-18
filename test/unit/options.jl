@@ -26,6 +26,6 @@ end
     # Invalid PMF
     @test_throws ArgumentError NonParametricDist([0.5, 0.3])  # doesn't sum to 1
 
-    # Only nuts sampler is supported — invalid symbols throw MethodError
-    @test_throws MethodError inference_opts(sampler = :advi)
+    # Unknown samplers are rejected
+    @test_throws ArgumentError inference_opts(sampler = :advi)
 end
