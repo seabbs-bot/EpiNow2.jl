@@ -72,7 +72,7 @@ export GPTarget, gp_Rt, gp_R0
 export PopPeriod, pop_forecast, pop_all
 export GrowthMethod, growth_infections, growth_infectiousness
 export BackcalcPrior, bc_infections, bc_none, bc_growth_rate
-export InferenceSampler, nuts
+export InferenceSampler, nuts, vb, laplace
 export SecondaryType, incidence, prevalence
 
 # ── Options ─────────────────────────────────────────────────────────────
