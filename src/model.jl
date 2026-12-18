@@ -22,10 +22,12 @@ function ComposableRecurrences.step(::SusceptibleDraw, θ, v, s)
     return infections, s - infections
 end
 
-# Renewal infections after `seed` with `pop` susceptibles, undepleted for the
-# first `free_days` days. Returns the infections and infectiousness of the
-# days after the seed.
-function _depleted_renewal(gt_pmf, R, seed, pop, pop_floor, free_days = 0)
+# Renewal infections after `seed`, with `pop` susceptibles (none for 0),
+# undepleted for the first `free_days` days. `seed` is a history, or one per
+# row for strata. Returns the infections of the days after the seed, and
+# their infectiousness when depleting.
+function _renewal(gt_pmf, R, seed; pop = 0.0, pop_floor = 1.0, free_days = 0)
+    pop > 0 || return (; y = Recurrence(gt_pmf)(R; history = seed), pressure = nothing)
     free = Recurrence(gt_pmf)(R[1:free_days]; history = seed, record = Pressure())
     seen = vcat(seed, free.y)
     pool = Depletion(
@@ -38,6 +40,10 @@ function _depleted_renewal(gt_pmf, R, seed, pop, pop_floor, free_days = 0)
         y = vcat(free.y, depleted.y), pressure = vcat(free.pressure, depleted.pressure),
     )
 end
+
+# Positional form for `infections_model`, until it calls `_renewal`.
+_depleted_renewal(gt_pmf, R, seed, pop, pop_floor, free_days = 0) =
+    _renewal(gt_pmf, R, seed; pop, pop_floor, free_days)
 
 # ── HSGP: Hilbert space Gaussian process approximation ───────────────────
 
@@ -1348,20 +1354,14 @@ function _extract_uncertain(d)
     return UncertainDistribution[]
 end
 
+# Reports summed over each window that ends on a day with `accumulate` false,
+# placed on that day, with zero on the days that accumulate.
 function _apply_accumulation(
         expected::AbstractVector, accumulate::AbstractVector{Bool}, n::Int
     )
-    buf = zero(eltype(expected))
-    return [
-        begin
-            buf = buf + expected[t]
-            if !accumulate[t]
-                out = buf
-                buf = zero(eltype(expected))
-                out
-            else
-                zero(eltype(expected))
-            end
-        end for t in 1:n
-    ]
+    ends = findall(!, accumulate[1:n])
+    day = fill(length(ends) + 1, n)
+    day[ends] = eachindex(ends)
+    sums = window_sums(expected[1:n], ends)
+    return vcat(sums, zero(eltype(sums)))[day]
 end
