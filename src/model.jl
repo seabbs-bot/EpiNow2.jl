@@ -1040,7 +1040,7 @@ function assemble_model(
         end
         steps
     else
-        bp_cumsum = cumsum(data.breakpoints)
+        bp_cumsum = cumsum(rt.use_breakpoints ? data.breakpoints : zero(data.breakpoints))
         vcat(bp_cumsum, fill(bp_cumsum[end], n_forecast))
     end
     bp_n = maximum(bps)
@@ -1353,6 +1353,7 @@ end
 # parameter bounds separately from the prior, so a truncated prior counts
 # with the mean of the distribution it truncates.
 _delay_mean(d::Distribution) = mean(d)
+_delay_mean(d::BoundedDelay) = mean(d.dist)
 _delay_mean(d::NonParametricDist) = sum((0:(length(d.pmf) - 1)) .* d.pmf)
 _delay_mean(d::UncertainDistribution) = mean(
     d.constructor(
