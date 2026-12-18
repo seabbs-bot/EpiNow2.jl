@@ -57,8 +57,8 @@ end
     args = (generation_time = gt_opts(LogNormal(1.6, 0.5)), initial_infections = 100.0)
     short = simulate_infections(R; args..., seeding_time = 1)
     long = simulate_infections(R; args..., seeding_time = 14)
-    # Growing seeds are smaller further back, so less infectiousness.
-    @test short.infections[1] > long.infections[1]
+    # A longer growing seed has more past infections, so more infectiousness.
+    @test long.infections[1] > short.infections[1]
     @test_throws ArgumentError simulate_infections(R; args..., seeding_time = 0)
 end
 
