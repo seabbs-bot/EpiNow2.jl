@@ -59,12 +59,16 @@ end
     @test out_no_pad.date[1] == Date(2024, 1, 1)
     @test count(out_no_pad.accumulate) == 4 * 6      # only gaps
 
-    # missing_dates = :zero fills gap with zero (no accumulate flag for
-    # the gap rows). Initial pad still applies to give 6 leading
-    # accumulate=true rows.
+    # The accumulation interval is only detected for missing_dates =
+    # :accumulate, so :zero and :ignore do not pad the start.
     out_zero = fill_missing(weekly; missing_dates = :zero)
-    @test count(out_zero.accumulate) == 6            # only leading pad
+    @test nrow(out_zero) == 29
+    @test !any(out_zero.accumulate)
     @test out_zero[out_zero.date .== Date(2024, 1, 2), :confirm][1] == 0
+    out_ignore = fill_missing(weekly; missing_dates = :ignore)
+    @test nrow(out_ignore) == 29
+    @test !any(out_ignore.accumulate)
+    @test ismissing(out_ignore[out_ignore.date .== Date(2024, 1, 2), :confirm][1])
 
     # initial_accumulate pads the start
     daily = DataFrame(

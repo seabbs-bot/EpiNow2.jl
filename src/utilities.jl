@@ -128,8 +128,9 @@ own. Mirrors EpiNow2's `fill_missing()`.
   count, with the same options as `missing_dates`.
 - `initial_accumulate`: number of days the first observation covers,
   itself included. The data are extended back so that the days before it are
-  accumulated into it. If `nothing` (default) and the data have a single
-  fixed interval of more than one day, that interval is used.
+  accumulated into it. If `nothing` (default), `missing_dates = :accumulate`
+  and the data have a single fixed interval of more than one day, that
+  interval is used. It is not detected for other `missing_dates` options.
 - `obs_column`: name of the column holding the counts (default `:confirm`).
 
 # Examples
@@ -176,9 +177,10 @@ function fill_missing(
     sorted = sort(data, :date)
 
     # A fixed reporting interval above one day means the padded start-up days
-    # must accumulate into the first observation.
+    # must accumulate into the first observation. Only detected when
+    # accumulating missing dates, as in R.
     init = initial_accumulate
-    if isnothing(init) && nrow(sorted) > 1
+    if isnothing(init) && missing_dates == :accumulate && nrow(sorted) > 1
         diffs = unique(diff(sorted.date))
         if length(diffs) == 1 && Dates.value(diffs[1]) > 1
             init = Dates.value(diffs[1])
