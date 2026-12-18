@@ -94,7 +94,6 @@ end
 end
 
 @testitem "epinow copies log messages to the logs folder" setup = [WorkflowSetup] begin
-    using Logging
     logs = mktempdir()
     date = Date(2024, 1, 1)
     EpiNow2._with_log_file(logs, "epinow", date) do
