@@ -109,7 +109,8 @@ end
 
 """
     fill_missing(data; missing_dates = :ignore, missing_obs = :ignore,
-                 initial_accumulate = nothing, obs_column = :confirm)
+                 initial_accumulate = nothing, obs_column = :confirm,
+                 by = nothing)
 
 Fill missing dates and observations in count data. Returns a copy of `data`
 on a complete daily grid with an `:accumulate` column for
@@ -132,6 +133,12 @@ own. Mirrors EpiNow2's `fill_missing()`.
   and the data have a single fixed interval of more than one day, that
   interval is used. It is not detected for other `missing_dates` options.
 - `obs_column`: name of the column holding the counts (default `:confirm`).
+- `by`: a column name, or vector of names, that identify separate series
+  such as regions. Every combination of their values is put on the same
+  date grid, so a series that lacks a date is padded rather than dropped.
+  A fixed reporting interval is only detected when every series has the
+  same one. Other columns are dropped, as without `by`. `nothing` (default)
+  treats `data` as one series.
 
 # Examples
 
@@ -150,11 +157,14 @@ function fill_missing(
         missing_obs::Symbol = :ignore,
         initial_accumulate::Union{Int, Nothing} = nothing,
         obs_column::Symbol = :confirm,
+        by::Union{Symbol, AbstractVector{Symbol}, Nothing} = nothing,
     )
+    by_cols = _by_columns(by)
     :date in propertynames(data) ||
         throw(ArgumentError("`data` must have a `:date` column"))
     obs_column in propertynames(data) ||
         throw(ArgumentError("`data` must have a `:$obs_column` column"))
+    _check_by_columns(data, by_cols)
     :accumulate in propertynames(data) &&
         throw(
         ArgumentError(
@@ -178,10 +188,19 @@ function fill_missing(
 
     # A fixed reporting interval above one day means the padded start-up days
     # must accumulate into the first observation. Only detected when
-    # accumulating missing dates, as in R.
+    # accumulating missing dates, as in R. With `by`, every series must share
+    # the interval.
     init = initial_accumulate
     if isnothing(init) && missing_dates == :accumulate && nrow(sorted) > 1
-        diffs = unique(diff(sorted.date))
+        diffs = unique(
+            reduce(
+                vcat,
+                [
+                    diff(g.date) for g in
+                        groupby(sorted, by_cols; skipmissing = false)
+                ]; init = Day[]
+            )
+        )
         if length(diffs) == 1 && Dates.value(diffs[1]) > 1
             init = Dates.value(diffs[1])
         end
@@ -191,22 +210,29 @@ function fill_missing(
         throw(ArgumentError("`initial_accumulate` must be ≥ 1"))
 
     start = sorted.date[1] - Day(init_n - 1)
-    stop = sorted.date[end]
-    full_dates = collect(start:Day(1):stop)
+    full_dates = collect(start:Day(1):sorted.date[end])
+    levels = [sort(unique(sorted[!, c])) for c in by_cols]
+    combos = vec(collect(Iterators.product(levels...)))
 
-    present = Set(sorted.date)
-    obs_lookup = Dict(d => v for (d, v) in zip(sorted.date, sorted[!, obs_column]))
+    key(row) = (row.date, Tuple(row[c] for c in by_cols)...)
+    obs_lookup = Dict(key(r) => r[obs_column] for r in eachrow(sorted))
 
     obs_eltype = eltype(sorted[!, obs_column])
-    fill_val = obs_eltype <: Union{Missing, Real} ? missing : zero(obs_eltype)
+    n = length(full_dates) * length(combos)
 
-    out = DataFrame(date = full_dates)
-    out[!, obs_column] = Vector{Union{obs_eltype, Missing}}(undef, length(full_dates))
-    out.accumulate = falses(length(full_dates))
+    out = DataFrame(date = repeat(full_dates; inner = length(combos)))
+    for (j, c) in enumerate(by_cols)
+        out[!, c] = [
+            combos[k][j] for _ in full_dates for k in eachindex(combos)
+        ]
+    end
+    out[!, obs_column] = Vector{Union{obs_eltype, Missing}}(undef, n)
+    out.accumulate = falses(n)
 
-    for (i, d) in enumerate(full_dates)
-        if d in present
-            v = obs_lookup[d]
+    for (i, row) in enumerate(eachrow(out))
+        k = key(row)
+        if haskey(obs_lookup, k)
+            v = obs_lookup[k]
             out[i, obs_column] = v
             if ismissing(v)
                 if missing_obs == :zero
@@ -215,41 +241,52 @@ function fill_missing(
                     out.accumulate[i] = true
                 end
             end
-        else
-            if missing_dates == :zero
-                out[i, obs_column] = zero(obs_eltype)
-            elseif missing_dates == :accumulate
-                out[i, obs_column] = missing
-                out.accumulate[i] = true
-            else  # :ignore — but we already added the row; restore as missing
-                out[i, obs_column] = missing
-            end
+        elseif missing_dates == :zero
+            out[i, obs_column] = zero(obs_eltype)
+        elseif missing_dates == :accumulate
+            out[i, obs_column] = missing
+            out.accumulate[i] = true
+        else  # :ignore: the row is already added, so restore it as missing
+            out[i, obs_column] = missing
         end
     end
 
-    # When detecting interval automatically and init was applied, also
-    # mark the initial padded days as accumulate (so they roll into the
-    # first observation rather than being dropped from the likelihood).
+    # The padded start-up days roll into the first observation rather than
+    # being dropped from the likelihood.
     if !isnothing(init)
-        for i in 1:(init_n - 1)
-            out.accumulate[i] = true
-        end
+        out.accumulate .|= out.date .< sorted.date[1]
     end
 
     return out
 end
 
+_by_columns(::Nothing) = Symbol[]
+_by_columns(by::Symbol) = [by]
+_by_columns(by::AbstractVector{Symbol}) = collect(by)
+
+function _check_by_columns(data::DataFrame, by_cols::Vector{Symbol})
+    for c in by_cols
+        c in propertynames(data) ||
+            throw(ArgumentError("`data` must have a `:$c` column"))
+    end
+    return
+end
+
 """
-    filter_leading_zeros(data; obs_column = :confirm)
+    filter_leading_zeros(data; obs_column = :confirm, by = nothing)
 
 Drop the rows before the first non-zero count. Mirrors EpiNow2's
-`filter_leading_zeros()`, without its `by` argument for grouped data.
+`filter_leading_zeros()`.
 
 # Arguments
 - `data`: a `DataFrame` with a `:date` column and the `obs_column`.
 
 # Keyword Arguments
 - `obs_column`: name of the column holding the counts (default `:confirm`).
+- `by`: a column name, or vector of names, that identify separate series.
+  As in R, they are only checked to exist. The cut-off is the first date
+  with a non-zero count in any series, so every series keeps the same dates
+  and rows of zeros after that date stay.
 
 # Examples
 
@@ -262,18 +299,20 @@ filter_leading_zeros(data)
 function filter_leading_zeros(
         data::DataFrame;
         obs_column::Symbol = :confirm,
+        by::Union{Symbol, AbstractVector{Symbol}, Nothing} = nothing,
     )
     :date in propertynames(data) ||
         throw(ArgumentError("`data` must have a `:date` column"))
     obs_column in propertynames(data) ||
         throw(ArgumentError("`data` must have a `:$obs_column` column"))
+    _check_by_columns(data, _by_columns(by))
     sorted = sort(data, :date)
     first_pos = findfirst(
         x -> !ismissing(x) && x > 0,
         sorted[!, obs_column]
     )
     isnothing(first_pos) && return DataFrame(sorted[1:0, :])
-    return DataFrame(sorted[first_pos:end, :])
+    return DataFrame(sorted[sorted.date .>= sorted.date[first_pos], :])
 end
 
 """
@@ -766,7 +805,7 @@ function bootstrapped_dist_fit(
 end
 
 """
-    get_regional_results(folder; regions = nothing)
+    get_regional_results(folder; regions = nothing, date = "latest")
 
 Read the results that [`regional_epinow`](@ref) saved with `target_folder`.
 
@@ -776,6 +815,8 @@ Read the results that [`regional_epinow`](@ref) saved with `target_folder`.
 # Keyword Arguments
 - `regions`: names of the regions to read; `nothing` (default) reads every
   subdirectory.
+- `date`: the subfolder of each region to read, `"latest"` (default) or the
+  `target_date` of a run. A `Date` is accepted.
 
 # Returns
 A `Dict` from region name to a `Dict` of `DataFrame`s with keys
@@ -803,7 +844,8 @@ results["north"][:rt]
 """
 function get_regional_results(
         folder::String;
-        regions::Union{Vector{String}, Nothing} = nothing
+        regions::Union{Vector{String}, Nothing} = nothing,
+        date::Union{Date, String} = "latest"
     )
     isdir(folder) || throw(ArgumentError("Directory not found: $folder"))
 
@@ -812,7 +854,7 @@ function get_regional_results(
 
     results = Dict{String, Dict{Symbol, DataFrame}}()
     for region in load_regions
-        region_dir = joinpath(folder, region)
+        region_dir = joinpath(folder, region, string(date))
         isdir(region_dir) || continue
 
         region_data = Dict{Symbol, DataFrame}()

@@ -199,7 +199,7 @@ end
     # The trailing accumulated days of the data count towards the period.
     partial = vcat(weekly, [true, true])
     @test pattern(partial, 7, nothing)[(end - 6):end] ==
-        [true, true, true, true, true, false, true]
+        [true, true, true, true, false, true, true]
     # An explicit period overrides detection, and 1 switches it off.
     @test pattern(weekly, 3, 1) == vcat(weekly, fill(false, 3))
     @test pattern(weekly, 0, 7) == weekly

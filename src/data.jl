@@ -179,6 +179,26 @@ end
 
 # ── Helpers ──────────────────────────────────────────────────────────────
 
+# The accumulation flags for the data followed by the forecast days, as R's
+# `add_horizon()` builds them. Forecast reports have to be accumulated on the
+# same schedule as the data they are compared with, so the period is taken
+# from the gaps between the unaccumulated days when it is not given. Days
+# already accumulated at the end of the data count towards the first window.
+function _forecast_accumulate(
+        accumulate::AbstractVector{Bool}, horizon::Int,
+        period::Union{Int, Nothing}
+    )
+    if isnothing(period)
+        gaps = unique(diff(findall(!, accumulate)))
+        period = length(gaps) == 1 && gaps[1] > 1 ? gaps[1] : 1
+    end
+    period == 1 && return vcat(accumulate, fill(false, horizon))
+    trailing = findfirst(!, reverse(accumulate))
+    already = isnothing(trailing) ? length(accumulate) : trailing - 1
+    future = [mod(k + already, period) != 0 for k in 1:horizon]
+    return vcat(accumulate, future)
+end
+
 function _fill_missing_dates(dates, confirm)
     full_range = dates[1]:Day(1):dates[end]
     full_confirm = zeros(Int, length(full_range))

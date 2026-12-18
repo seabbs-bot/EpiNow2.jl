@@ -688,21 +688,33 @@ backcalc_opts(; kwargs...) = BackcalcOpts(; kwargs...)
 # ── Forecasting ──────────────────────────────────────────────────────────
 
 """
-    ForecastOpts(; horizon)
+    ForecastOpts(; horizon, accumulate)
 
 Forecast options. Construct with [`forecast_opts`](@ref).
 """
 Base.@kwdef struct ForecastOpts
     horizon::Int = 7
+    accumulate::Union{Int, Nothing} = nothing
+
+    function ForecastOpts(horizon, accumulate)
+        isnothing(accumulate) || accumulate >= 1 ||
+            throw(ArgumentError("`accumulate` must be at least 1"))
+        return new(horizon, accumulate)
+    end
 end
 
 """
-    forecast_opts(; horizon = 7)
+    forecast_opts(; horizon = 7, accumulate = nothing)
 
 Forecast options.
 
 # Keyword Arguments
 - `horizon`: number of days into the future to forecast (default 7).
+- `accumulate`: number of days to accumulate forecast reports over, for
+  example 7 for weekly reporting. `nothing` (default) uses the interval of
+  the accumulation in the data when it is fixed, and forecasts daily
+  otherwise. Set 1 to forecast daily whatever the data do. See
+  [`fill_missing`](@ref).
 
 # Returns
 A `ForecastOpts` object.
@@ -711,7 +723,7 @@ A `ForecastOpts` object.
 
 ```julia
 using EpiNow2
-forecast_opts(horizon = 14)
+forecast_opts(horizon = 28, accumulate = 7)
 ```
 """
 forecast_opts(; kwargs...) = ForecastOpts(; kwargs...)
