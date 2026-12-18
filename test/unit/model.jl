@@ -261,3 +261,52 @@ end
     @test EpiNow2._reported_share([0.2, 0.3], 4) ≈ [0.5, 0.5, 0.5, 0.2]
     @test EpiNow2._reported_share(pmf, 2) ≈ [0.7, 0.2]
 end
+
+@testitem "HSGP spectral densities and bases match R's Stan functions" setup = [TestSetup] begin
+    # Reference values evaluated in R from the formulas in
+    # inst/stan/functions/gaussian_process.stan (alpha = 0.1, rho = 0.3,
+    # L = 1.8, M = 5).
+    args = (5, 1.8, 0.1, 0.3)
+    @test EpiNow2.hsgp_coefficients(args..., se, Inf) ≈
+        [0.08524405013, 0.08097286763, 0.07432448811, 0.06592365781, 0.05650249542] rtol = 1.0e-8
+    @test EpiNow2.hsgp_coefficients(args..., matern, 0.5) ≈
+        [0.07493426514, 0.06862215908, 0.06091731075, 0.05349528212, 0.04702327512] rtol = 1.0e-8
+    @test EpiNow2.hsgp_coefficients(args..., ou, 0.5) ==
+        EpiNow2.hsgp_coefficients(args..., matern, 0.5)
+    @test EpiNow2.hsgp_coefficients(args..., matern, 1.5) ≈
+        [0.0813766726, 0.07626622299, 0.06904003982, 0.06095447509, 0.05297738796] rtol = 1.0e-8
+    @test EpiNow2.hsgp_coefficients(args..., matern, 2.5) ≈
+        [0.08287972823, 0.07808058879, 0.0710449521, 0.06282587087, 0.05436903542] rtol = 1.0e-8
+    # Periodic, with the cosine and sine coefficients sharing a density
+    per = EpiNow2.hsgp_coefficients(5, 1.8, 0.1, 0.8, periodic, 1.5)
+    @test per[1:5] ≈
+        [0.06619433769, 0.03950115776, 0.01967780968, 0.008569205344, 0.003353809622] rtol = 1.0e-8
+    @test per[6:10] == per[1:5]
+    # Short lengthscales have a large Bessel argument that overflows
+    # `besseli`
+    short = EpiNow2.hsgp_coefficients(5, 1.8, 0.1, 0.03, periodic, 1.5)
+    @test short[1:5] ≈
+        [0.01546882541, 0.01545838278, 0.01544099407, 0.01541668275, 0.01538548161] rtol = 1.0e-8
+
+    # Bases, n = 7, M = 3, L = 1.5
+    phi = EpiNow2.hsgp_basis(3, 1.5, 7)
+    @test phi[1, :] ≈ [0.4082482905, 0.7071067812, 0.8164965809] rtol = 1.0e-8
+    @test phi[4, :] ≈ [0.8164965809, 0.0, -0.8164965809] atol = 1.0e-12
+    @test phi[7, :] ≈ [0.4082482905, -0.7071067812, 0.8164965809] rtol = 1.0e-8
+    pp = EpiNow2.hsgp_periodic_basis(3, 1.0, 7)
+    @test pp[1, :] ≈
+        [0.5403023059, -0.4161468365, -0.9899924966, -0.8414709848, -0.9092974268, -0.1411200081] rtol = 1.0e-8
+end
+
+@testitem "gp_opts mirrors R's kernel and Matern order handling" setup = [TestSetup] begin
+    @test gp_opts(kernel = se).matern_order == Inf
+    @test gp_opts(kernel = ou).matern_order == 0.5
+    @test gp_opts(kernel = ou, matern_order = 2.5).matern_order == 0.5
+    @test gp_opts().matern_order == 1.5
+    @test_logs (:warn, r"Uncommon Matern") gp_opts(matern_order = 3.5)
+    @test_logs gp_opts(matern_order = 2.5)
+    # OU chooses its basis as the Matern 1/2 kernel does
+    @test EpiNow2.gp_basis_settings(gp_opts(kernel = ou), 59) ==
+        EpiNow2.gp_basis_settings(gp_opts(matern_order = 0.5), 59)
+    @test_throws ArgumentError EpiNow2.gp_basis_settings(gp_opts(), 1)
+end
