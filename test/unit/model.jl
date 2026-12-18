@@ -30,6 +30,21 @@ end
     @test R_back ≈ 1.5 atol = 0.05
 end
 
+@testitem "R_to_growth is finite for small R with a long generation time" setup = [TestSetup] begin
+    # Cases from R's test-stan-rt.R (R_to_r with zero mass after the support).
+    # All mass on day one: the root is log(R).
+    gt = vcat(1.0, zeros(40))
+    @test R_to_growth(1.0e-10, gt) ≈ log(1.0e-10) rtol = 1.0e-10
+    # Mass on days one and two: exp(-r) solves x^2 + x = 2 / R.
+    gt2 = vcat(0.5, 0.5, zeros(197))
+    for R in (1.0e-6, 1.0e-4)
+        root = -log((sqrt(1 + 8 / R) - 1) / 2)
+        r = R_to_growth(R, gt2)
+        @test isfinite(r)
+        @test r ≈ root rtol = 1.0e-8
+    end
+end
+
 @testitem "GP basis settings follow the lengthscale prior" setup = [TestSetup] begin
     # Reference values from R's gp_basis_settings() with the default
     # Matern 3/2 kernel and lengthscale prior, LogNormal(mean = 21, sd = 7,
