@@ -155,6 +155,7 @@ function epinow(
         target_date::Union{Date, Nothing} = nothing,
         verbose::Bool = true
     )
+    _check_target_folder(target_folder)
     t0 = time()
 
     # Forecast `forecast.horizon` days beyond the target date rather than
@@ -180,6 +181,14 @@ function epinow(
     end
 
     return result
+end
+
+# An existing file cannot hold results, so fail before fitting rather than
+# when saving, as R's `epinow()` does.
+function _check_target_folder(folder)
+    !isnothing(folder) && isfile(folder) &&
+        throw(ArgumentError("`target_folder` is not a directory: $folder"))
+    return
 end
 
 function _save_results(result::EpinowResult, folder::String)

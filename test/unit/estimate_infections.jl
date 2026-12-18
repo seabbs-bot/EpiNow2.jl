@@ -645,3 +645,16 @@ end
     # from zero infections.
     @test fc.median[1] > 0.5 * last_reports
 end
+
+@testitem "epinow rejects an existing file as target_folder" setup = [TestSetup] begin
+    data = _test_data()
+    file = tempname()
+    write(file, "not a directory")
+    @test_throws ArgumentError epinow(data; target_folder = file, verbose = false)
+    @test_throws ArgumentError regional_epinow(
+        DataFrame(
+            date = data.date, confirm = data.confirm, region = "a"
+        ); target_folder = file
+    )
+    rm(file)
+end

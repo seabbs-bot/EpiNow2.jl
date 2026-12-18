@@ -58,6 +58,8 @@ function regional_epinow(
     )
     :region in propertynames(data) || throw(ArgumentError("Data must have a :region column"))
 
+    _check_target_folder(target_folder)
+
     regions = unique(data.region)
     n_regions = length(regions)
 
