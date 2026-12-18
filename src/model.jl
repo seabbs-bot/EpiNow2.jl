@@ -293,6 +293,7 @@ struct UncertainDelays{U <: Tuple, P, F <: AbstractVector{Float64}, G}
     post::G
 end
 function UncertainDelays(dist, weight = 1.0; post = identity)
+    weight >= 1 || throw(ArgumentError("a delay prior weight must be at least 1"))
     uncertain = Tuple(_extract_uncertain(dist))
     return UncertainDelays(
         uncertain, isempty(uncertain) ? nothing : _joint_prior(uncertain),
@@ -990,17 +991,16 @@ function assemble_model(
     # [0; cumsum(bp_effects)] for t = 1:total_times. A random walk is a
     # breakpoint every `rw` days, as in R's `create_rt_data()`.
     bps = if rt.use_rt && rt.rw > 0
-        steps = [div(t, rt.rw) for t in 1:total_times]
-        if rt.future != project
-            max_bps = total_times - n_forecast + fixed_offset
-            if max_bps < total_times
-                steps[(max_bps + 1):end] .= steps[max_bps]
-            end
-        end
-        steps
+        [div(t, rt.rw) for t in 1:total_times]
     else
         bp_cumsum = cumsum(data.breakpoints)
         vcat(bp_cumsum, fill(bp_cumsum[end], n_forecast))
+    end
+    # Breakpoints after the day from which `future` holds Rt are ignored, as
+    # in R, whether they come from a random walk or from the data.
+    max_bps = total_times - n_forecast + fixed_offset
+    if rt.future != project && max_bps < total_times
+        bps[(max_bps + 1):end] .= bps[max_bps]
     end
     # Back-calculation has no breakpoints.
     bp_n = rt.use_rt ? maximum(bps) : 0
