@@ -134,7 +134,7 @@ end
     basis = randn(total_times - 3, n_basis)
     design = EpiNow2._rt_design(basis, true, total_times, n_observed, 0, bps)
     @test design.gp * coefficients ≈ hold(basis * coefficients)
-    @test isnothing(design.bp)
+    @test size(design.bp) == (total_times, 0)
 end
 
 @testitem "the Poisson likelihood returns NaN rather than failing on a NaN mean" setup = [TestSetup] begin
@@ -260,4 +260,44 @@ end
     # A PMF that does not sum to one plateaus at its sum.
     @test EpiNow2._reported_share([0.2, 0.3], 4) ≈ [0.5, 0.5, 0.5, 0.2]
     @test EpiNow2._reported_share(pmf, 2) ≈ [0.7, 0.2]
+end
+
+@testitem "ForwardDiff and Mooncake gradients agree for each latent and observation piece" setup = [TestSetup] begin
+    using ADTypes, ForwardDiff
+    DPPL = EpiNow2.Turing.DynamicPPL
+    LDP = DPPL.LogDensityProblems
+    data = _test_data()
+    data.accumulate = repeat([true, false], 15)
+    lognormal = UncertainDistribution(
+        (μ, σ) -> LogNormal(μ, σ),
+        [Normal(0.5, 0.2), truncated(Normal(0.3, 0.1); lower = 0.01)], 10.0
+    )
+    build(; rt = rt_opts(), obs = obs_opts(), gp = gp_opts(), d = data) =
+        EpiNow2.assemble_model(
+        EpiNow2.EpiData(d);
+        generation_time = gt_opts(Gamma(2.0, 2.0)),
+        delays = delay_opts(lognormal), truncation = trunc_opts(lognormal),
+        rt = rt, backcalc = backcalc_opts(), gp = gp, obs = obs,
+        forecast = forecast_opts(horizon = 7)
+    ).model
+    models = (
+        build(), build(; d = _test_data()),
+        build(; rt = rt_opts(pop = 1.0e4, pop_period = pop_forecast)),
+        build(; rt = rt_opts(use_rt = false)),
+        build(; rt = rt_opts(use_rt = false), gp = nothing),
+        build(; obs = obs_opts(family = poisson, week_effect = false)),
+        build(; rt = rt_opts(rw = 7), gp = nothing),
+    )
+    for model in models
+        ldf(ad) = DPPL.LogDensityFunction(
+            model, DPPL.getlogjoint_internal, DPPL.LinkAll(); adtype = ad
+        )
+        forward = ldf(AutoForwardDiff(; chunksize = 4))
+        reverse_ = ldf(AutoMooncake())
+        θ = fill(0.1, LDP.dimension(forward))
+        lp, g = LDP.logdensity_and_gradient(forward, θ)
+        lp_r, g_r = LDP.logdensity_and_gradient(reverse_, θ)
+        @test lp ≈ lp_r
+        @test maximum(abs.(g .- g_r) ./ (1 .+ abs.(g))) < 1.0e-6
+    end
 end

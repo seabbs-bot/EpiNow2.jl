@@ -93,7 +93,8 @@ function _initial_params(model)
     fallback = InitFromPrior()
     args = hasproperty(model.args, :setup) ? merge(model.args, model.args.setup) :
         model.args
-    (hasproperty(args, :use_rt) && args.use_rt) || return fallback
+    (hasproperty(args, :latent) && args.latent isa RenewalLatent) ||
+        return fallback
     init = (; R_mean = rand(args.rt_prior), log_initial_infections = randn())
     if args.use_gp
         n_gp = args.gp_kernel == periodic ? 2 * args.gp_n_basis : args.gp_n_basis
@@ -102,8 +103,8 @@ function _initial_params(model)
     if args.bp_n > 0
         init = (; init..., bp_sd = abs(0.1 * randn()), bp_effects = 0.1 .* randn(args.bp_n))
     end
-    if args.use_week_effect
-        init = (; init..., week_effect = fill(1 / args.week_length, args.week_length))
+    if !isnothing(args.week)
+        init = (; init..., week_effect = fill(1 / args.week.length, args.week.length))
     end
     isempty(args.gt.uncertain) ||
         (init = (; init..., gt_params = _near_means(args.gt)))

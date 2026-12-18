@@ -300,26 +300,78 @@ function UncertainDelays(dist, weight = 1.0; post = identity)
     )
 end
 
-"""
-    apply_day_of_week(expected, effect, start_day, n)
+# ── Pieces of the model chosen at assembly ──────────────────────────────
 
-Scale expected values by day-of-week effects. AD-safe (no mutation).
-"""
-function apply_day_of_week(
-        expected::AbstractVector,
-        effect::AbstractVector,
-        start_day::Int,
-        n::Int
-    )
-    return expected .* effect[mod1.(start_day .+ (0:(n - 1)), 7)]
+# A quantity that varies over time, as R's state engine builds Rt and the
+# back-calculation scaling: a level plus a GP, with design `gp` for its
+# weighted basis coefficients, plus random walk steps at breakpoints, with
+# design `rw`. A component that is not used has no columns.
+struct LatentState
+    gp::Matrix{Float64}
+    rw::Matrix{Float64}
 end
+_state_path(s::LatentState, level, gp_w, rw_w) = level .+ s.gp * gp_w .+ s.rw * rw_w
+# The state on the first day, without the rest of the path.
+function _state_at_first(s::LatentState, level, gp_w, rw_w)
+    return level + _first_row_dot(s.gp, gp_w) + _first_row_dot(s.rw, rw_w)
+end
+function _first_row_dot(M, w)
+    return sum(M[1, j] * w[j] for j in eachindex(w); init = zero(eltype(w)))
+end
+
+# How infections arise: from Rt (the exponential of the state) by the
+# renewal equation, or by back-calculation, scaling the shifted cases by the
+# exponential of the state. Each is a type, so the model's branches fold
+# away when it is compiled.
+struct RenewalLatent
+    state::LatentState
+    seeding_time::Int
+    # Days before depletion starts (`pop_forecast`), and the floor of the
+    # susceptible pool.
+    free_days::Int
+    pop_floor::Float64
+end
+
+struct BackcalcLatent
+    state::LatentState
+    seeding_time::Int
+    shifted_cases::Vector{Float64}
+    prior::BackcalcPrior
+    # Windows of the centred moving average of Rt and their widths.
+    window_starts::Vector{Int}
+    window_ends::Vector{Int}
+    window_widths::Vector{Int}
+end
+
+# The day of the week of each reported day, as an index into the effect.
+struct WeekEffect
+    day::Vector{Int}
+    length::Int
+end
+
+# Days whose reports are summed into the next reporting day: `ends` closes
+# each window and `slot[t]` is the window that day `t` reports, or 0.
+struct Accumulation
+    ends::Vector{Int}
+    slot::Vector{Int}
+end
+function Accumulation(accumulate::AbstractVector{Bool})
+    ends = findall(!, accumulate)
+    slot = zeros(Int, length(accumulate))
+    slot[ends] .= eachindex(ends)
+    return Accumulation(ends, slot)
+end
+
+struct NegBinObs end
+struct PoissonObs end
+_obs_family(family::ObsFamily) = family == negbin ? NegBinObs() : PoissonObs()
 
 # ══════════════════════════════════════════════════════════════════════════
 # Turing models
 # ══════════════════════════════════════════════════════════════════════════
 
 """
-    infections_model(data, gt_pmf, delay_pmf, ...)
+    infections_model(cases, pop, pop_prior, setup)
 
 The core Turing model for EpiNow2's `estimate_infections`.
 
@@ -329,6 +381,9 @@ Generative process:
 3. Convolve with reporting delay
 4. Apply day-of-week effects
 5. Observe with NegBin/Poisson likelihood
+
+Every parameter is sampled first; `_observe` then maps them to the
+expected reports and the likelihood in one call.
 """
 @model function infections_model(
         cases::ObsData,
@@ -342,28 +397,15 @@ Generative process:
     (;
         gt_pmf,
         delay_pmf,
-        n_times,
-        n_forecast,
-        seeding_time,
         initial_infections_guess,
-        hsgp_basis_matrix,
-        use_rt,
+        latent,
         use_gp,
         gp_n_basis,
         gp_boundary,
         gp_kernel,
         gp_matern_order,
-        gp_on,
         n_noise_terms,
-        use_week_effect,
-        week_length,
-        start_day,
-        obs_family,
-        use_obs_scale,
-        accumulate,
-        pop_period,
-        pop_floor,
-        pop_start,
+        week,
         rt_prior,
         gp_alpha_prior,
         gp_ls_prior,
@@ -371,17 +413,11 @@ Generative process:
         obs_scale_prior,
         gt,
         delay,
-        trunc_pmf,
         trunc,
         obs_weight,
         bp_n,
-        bps,
-        shifted_cases,
-        backcalc_prior,
-        backcalc_rt_half_window,
-        rt_design,
+        family,
     ) = setup
-    total_times = n_times + n_forecast
 
     # ── Uncertain delay parameters ────────────────────────────────────
     # When delay distributions have uncertain parameters, sample them and
@@ -399,273 +435,204 @@ Generative process:
         delay_pmf = _delay_pmf(delay, delay_params)
     end
 
-    if use_rt
-        # ── Rt ───────────────────────────────────────────────────────
-        # The sampled intercept is the mean of log Rt over the observed
-        # window, which keeps it from trading off against the GP and
-        # breakpoint paths. The user's Rt prior applies to the derived
-        # initial Rt, R[1], below.
+    # ── Time-varying state ───────────────────────────────────────────
+    # As in R, Rt and the back-calculation scaling are one kind of state: a
+    # level plus a GP and random walk steps at breakpoints (`LatentState`).
+    # For Rt the level is sampled: the mean of log Rt over the observed
+    # window, which keeps it from trading off against the GP and breakpoint
+    # paths. The user's Rt prior applies to the derived initial Rt, R[1],
+    # below.
+    if latent isa RenewalLatent
         R_mean ~ Turing.FlatPos(0.0)
+    end
 
-        # A plain vector of zeros, not `nothing`, so that the type of each
-        # term is the same whether or not it is used (Enzyme rejects unions).
-        gp_values = zeros(total_times)
-        if use_gp
-            gp_alpha ~ truncated(gp_alpha_prior; lower = 0.0)
-            gp_rho ~ truncated(gp_ls_prior; lower = 0.0)
-            rescaled_rho = 2.0 * gp_rho / max(n_noise_terms - 1, 1)
-            # Periodic kernel uses 2*n_basis terms (cos + sin components)
-            n_gp_terms = gp_kernel == periodic ? 2 * gp_n_basis : gp_n_basis
-            gp_z ~ filldist(Normal(0.0, 1.0), n_gp_terms)
-            spd_weights = hsgp_coefficients(
-                gp_n_basis, gp_boundary,
-                gp_alpha, rescaled_rho, gp_kernel, gp_matern_order
-            )
-            gp_values = rt_design.gp * (spd_weights .* gp_z)
-        end
+    # Weights of the GP basis and random walk steps; zero-length vectors, not
+    # `nothing`, without them, so that their types are the same whether or
+    # not they are used (Enzyme rejects unions).
+    gp_w = zeros(size(latent.state.gp, 2))
+    if use_gp
+        gp_alpha ~ truncated(gp_alpha_prior; lower = 0.0)
+        gp_rho ~ truncated(gp_ls_prior; lower = 0.0)
+        rescaled_rho = 2.0 * gp_rho / max(n_noise_terms - 1, 1)
+        # Periodic kernel uses 2*n_basis terms (cos + sin components)
+        n_gp_terms = gp_kernel == periodic ? 2 * gp_n_basis : gp_n_basis
+        gp_z ~ filldist(Normal(0.0, 1.0), n_gp_terms)
+        spd_weights = hsgp_coefficients(
+            gp_n_basis, gp_boundary,
+            gp_alpha, rescaled_rho, gp_kernel, gp_matern_order
+        )
+        gp_w = spd_weights .* gp_z
+    end
 
-        bp_values = zeros(total_times)
-        if bp_n > 0
-            bp_sd ~ truncated(Normal(0.0, 0.1); lower = 0.0)
-            bp_effects ~ filldist(Normal(0.0, bp_sd), bp_n)
-            bp_values = rt_design.bp * bp_effects
-        end
+    bp_w = zeros(bp_n)
+    if bp_n > 0
+        bp_sd ~ truncated(Normal(0.0, 0.1); lower = 0.0)
+        bp_effects ~ filldist(Normal(0.0, bp_sd), bp_n)
+        bp_w = bp_effects
+    end
 
-        # log Rt is linear in the GP coefficients and breakpoint effects;
-        # the design matrices centre the paths so that the mean of log Rt
-        # over the observed window is log(R_mean).
-        log_R = fill(log(R_mean), total_times) .+ gp_values .+ bp_values
-
+    if latent isa RenewalLatent
         # Prior on R[1]. The sampler moves on R_mean, whose positivity
         # transform already contributes log(R_mean), so the Jacobian of the
         # map to R[1] is log(R[1]) - log(R_mean).
-        Turing.@addlogprob! logpdf(rt_prior, exp(log_R[1])) +
-            log_R[1] - log(R_mean)
+        log_R1 = _state_at_first(latent.state, log(R_mean), gp_w, bp_w)
+        Turing.@addlogprob! logpdf(rt_prior, exp(log_R1)) + log_R1 - log(R_mean)
 
         # ── Initial conditions (seeding) ─────────────────────────────
         log_initial_infections ~ Normal(initial_infections_guess, 2.0)
-        r = R_to_growth(exp(log_R[1]), gt_pmf)
-        if use_obs_scale
+        if !isnothing(obs_scale_prior)
             frac_observed ~ obs_scale_prior
         end
-        log_seed_scale = use_obs_scale ?
+        log_seed_scale = !isnothing(obs_scale_prior) ?
             log_initial_infections - log(frac_observed) :
             log_initial_infections
-        initial_infections = [
-            exp(log_seed_scale + r * (s - 1 - seeding_time))
-                for s in 1:seeding_time
-        ]
 
-        R = exp.(log_R)
-
-        # ── Generate infections (renewal equation) ───────────────────
         # Sample population if uncertain
         if !isnothing(pop_prior)
             pop ~ pop_prior
         end
-
-        if pop > 0
-            # Depletion starts after `pop_start` days for `pop_forecast`.
-            free_days = pop_period == pop_all ? 0 : clamp(pop_start, 0, total_times)
-            run = _depleted_renewal(
-                gt_pmf, R, initial_infections, pop, pop_floor, free_days
-            )
-            run_infections = run.y
-            all_infections = vcat(initial_infections, run_infections)
-            # The depletion-adjusted Rt is the ratio of new infections to
-            # infectiousness, floored to avoid 0 / 0.
-            R_adjusted = run_infections ./ (1.0e-5 .+ run.pressure)
-        else
-            all_infections = vcat(
-                initial_infections,
-                Recurrence(gt_pmf)(R; history = initial_infections)
-            )
-            R_adjusted = R
-        end
-
-        # Extract post-seeding infections
-        infections = all_infections[(seeding_time + 1):end]
-    else
-        # ── Back-calculation (deconvolution without Rt) ──────────────
-        # GP noise applied to shifted cases to recover infections
-        if use_gp
-            gp_alpha ~ truncated(gp_alpha_prior; lower = 0.0)
-            gp_rho ~ truncated(gp_ls_prior; lower = 0.0)
-            rescaled_rho = 2.0 * gp_rho / max(n_noise_terms - 1, 1)
-            n_gp_terms = gp_kernel == periodic ? 2 * gp_n_basis : gp_n_basis
-            gp_z ~ filldist(Normal(0.0, 1.0), n_gp_terms)
-            spd_weights = hsgp_coefficients(
-                gp_n_basis, gp_boundary,
-                gp_alpha, rescaled_rho, gp_kernel, gp_matern_order
-            )
-            noise = hsgp_basis_matrix * (spd_weights .* gp_z)
-        else
-            noise = zeros(seeding_time + total_times)
-        end
-
-        exp_noise = exp.(noise)
-
-        all_infections = if backcalc_prior == bc_infections
-            1.0e-5 .+ shifted_cases .* exp_noise
-        elseif backcalc_prior == bc_none
-            1.0e-5 .+ exp_noise
-        elseif backcalc_prior == bc_growth_rate
-            first_infections = 1.0e-5 + shifted_cases[1] * exp_noise[1]
-            vcat(
-                first_infections,
-                first_infections .* cumprod(exp_noise[2:end])
-            )
-        else
-            error("Unknown backcalc prior: $backcalc_prior")
-        end
-        infections = all_infections[(seeding_time + 1):end]
-
-        # Infectiousness at lag 1 onwards, so a lag-0 weight of zero.
-        pressure = Convolution(vcat(0.0, gt_pmf))(all_infections)
-        raw_R = all_infections[(seeding_time + 1):end] ./
-            (1.0e-5 .+ pressure[(seeding_time + 1):end])
-        days = 1:total_times
-        R = window_sums(
-            raw_R,
-            max.(1, days .- backcalc_rt_half_window),
-            min.(total_times, days .+ backcalc_rt_half_window)
-        ) ./ (
-            min.(total_times, days .+ backcalc_rt_half_window) .-
-                max.(1, days .- backcalc_rt_half_window) .+ 1
+        latent_params = (;
+            level = log(R_mean), gp_w, bp_w, log_seed_scale, pop,
         )
-        log_R = log.(R)
-        # No depletion adjustment in the back-calculation branch.
-        R_adjusted = R
+    else
+        latent_params = (; level = 0.0, gp_w, bp_w)
     end
 
-    # ── Map to expected reports ──────────────────────────────────────
-    # Convolve all infections, seeding period included, and keep the reports
-    # after it.
-    expected_reports = Convolution(delay_pmf)(all_infections)[(seeding_time + 1):end]
-
     # ── Day-of-week effect ───────────────────────────────────────────
-    if use_week_effect
-        week_effect ~ Dirichlet(fill(1.0, week_length))
-        scaled_effect = week_effect .* week_length
-        expected_reports = apply_day_of_week(
-            expected_reports, scaled_effect, start_day, total_times
-        )
+    week_effect_scaled = nothing
+    if !isnothing(week)
+        week_effect ~ Dirichlet(fill(1.0, week.length))
+        week_effect_scaled = week_effect .* week.length
     end
 
     # ── Observation scale (fraction reported) ────────────────────────
-    if use_obs_scale
-        if !use_rt
-            frac_observed ~ obs_scale_prior
-        end
-        expected_reports = expected_reports .* frac_observed
+    if !isnothing(obs_scale_prior) && latent isa BackcalcLatent
+        frac_observed ~ obs_scale_prior
     end
+    frac = isnothing(obs_scale_prior) ? nothing : frac_observed
 
     # ── Truncation adjustment ─────────────────────────────────────
+    trunc_pmf = nothing
     if !isnothing(trunc)
         trunc_params ~ trunc.prior
         Turing.@addlogprob! _prior_weight_logp(trunc, trunc_params)
         trunc_pmf = _delay_pmf(trunc, trunc_params)
     end
 
-    # As in R, truncation only enters the likelihood: the reports returned
-    # stay untruncated, and only observed days are truncated.
-    obs_reports = expected_reports
-    if !isnothing(trunc_pmf)
-        # Each observed day is scaled by the share of its reports made by the
-        # end of the data, and forecast days by one.
-        scale = vcat(
-            _reported_share(trunc_pmf, n_times),
-            ones(length(expected_reports) - n_times)
-        )
-        obs_reports = expected_reports .* scale
-    end
-
-    # ── Accumulation (e.g., weekly reporting) ────────────────────────
-    if any(accumulate)
-        # Extend accumulate pattern to cover the forecast period
-        accum_full = if length(accumulate) < total_times
-            vcat(accumulate, fill(false, total_times - length(accumulate)))
-        else
-            accumulate[1:total_times]
-        end
-        expected_reports = _apply_accumulation(
-            expected_reports, accum_full, total_times
-        )
-        obs_reports = _apply_accumulation(obs_reports, accum_full, total_times)
-    end
-
     # ── Likelihood ───────────────────────────────────────────────────
-    if obs_family == negbin
+    φ = nothing
+    if family isa NegBinObs
         reporting_overdispersion ~ truncated(
             obs_dispersion_prior; lower = 0.0
         )
         φ = 1.0 / reporting_overdispersion^2
-        Turing.@addlogprob! obs_weight *
-            _negbin2_loglik(cases, obs_reports, φ)
-    else  # poisson
-        Turing.@addlogprob! obs_weight * _poisson_loglik(cases, obs_reports)
     end
 
-    # ── Return generated quantities ──────────────────────────────────
+    ll, out = _observe(
+        (;
+            latent_params..., gt_pmf, delay_pmf, week = week_effect_scaled,
+            frac, trunc_pmf, φ,
+        ),
+        setup, cases
+    )
+    Turing.@addlogprob! obs_weight * ll
+    return out
+end
+
+"""
+    _observe(params, setup, cases)
+
+Log likelihood of `cases` and the returned quantities (`infections`,
+`reports`, `R`, `R_unadjusted`, `log_R`) of the infections model at its
+sampled parameters `params`, with the fixed parts of the model in `setup`.
+"""
+_observe(θ::NamedTuple, s, cases) = _observe(nothing, θ, s, cases)
+function _observe(::Nothing, θ, s, cases)
+    (; infections, seed, R, R_adjusted, log_R) = _latent(s.latent, θ, s)
+    # Reports: the infections, seeding period included, convolved with the
+    # delay and scaled by the day-of-week effect and the fraction observed.
+    reports = Convolution(θ.delay_pmf)(
+        infections; history = seed, gain = _obs_gain(s.week, θ.week, θ.frac)
+    )
+    # As in R, truncation only enters the likelihood: the reports returned
+    # stay untruncated, and only observed days are truncated.
+    obs_reports = _truncate(reports, s.trunc_share, θ.trunc_pmf, s.n_times)
+    ll = _loglik(s.family, cases, _accumulate(s.accumulate, obs_reports), θ.φ)
     # `R` is the depletion-adjusted (effective) reproduction number when
     # `pop > 0`; `R_unadjusted` is the transmission Rt assuming a fully
     # susceptible population (mirrors EpiNow2 R v1.8 split). When pop is
     # off, both are identical.
-    return (
-        infections = infections,
-        reports = expected_reports,
-        R = R_adjusted,
-        R_unadjusted = R,
-        log_R = log_R,
-    )
+    return ll, (;
+            infections, reports = _accumulate(s.accumulate, reports),
+            R = R_adjusted, R_unadjusted = R, log_R,
+        )
 end
 
-"""
-    NegativeBinomial2(μ, φ)
-
-Negative binomial parameterised by mean `μ` and precision `φ`.
-Var = μ + μ²/φ. Equivalent to Stan's neg_binomial_2.
-Only for use with non-AD-tracked arguments (e.g. for sampling).
-"""
-function NegativeBinomial2(μ, φ)
-    p = φ / (μ + φ)
-    r = φ
-    return NegativeBinomial(r, p)
+function _latent(l::RenewalLatent, θ, s)
+    log_R = _state_path(l.state, θ.level, θ.gp_w, θ.bp_w)
+    R = exp.(log_R)
+    # The seed grows at the rate implied by R[1] up to the day before the
+    # first infections.
+    r = R_to_growth(R[1], θ.gt_pmf)
+    seed = exponential_history(exp(θ.log_seed_scale - r), r, l.seeding_time)
+    if θ.pop > 0
+        run = _depleted_renewal(
+            θ.gt_pmf, R, seed, θ.pop, l.pop_floor, l.free_days
+        )
+        # The depletion-adjusted Rt is the ratio of new infections to
+        # infectiousness, floored to avoid 0 / 0.
+        infections = run.y
+        R_adjusted = infections ./ (1.0e-5 .+ run.pressure)
+    else
+        infections = Recurrence(θ.gt_pmf)(R; history = seed)
+        R_adjusted = R
+    end
+    return (; infections, seed, R, R_adjusted, log_R)
 end
 
-# Mean of each observation, floored at 1e-6, for the first `length(obs.y)`
-# reports.
-_floored_means(obs::ObsData, reports) = max.(reports[1:length(obs.y)], 1.0e-6)
-
-"""
-    _negbin2_loglik(obs, reports, φ)
-
-Log likelihood of the counts `obs` under NegativeBinomial2(μ, φ), with the
-means `reports` floored at 1e-6. AD-compatible: avoids constructing a
-distribution with tracked parameters. Uses
-log p(y|μ,φ) = logΓ(y+φ) - logΓ(φ) - logΓ(y+1)
-    + φ log(φ/(μ+φ)) + y log(μ/(μ+φ)).
-"""
-function _negbin2_loglik(obs::ObsData, reports::AbstractVector, φ)
-    μ = _floored_means(obs, reports)
-    y = obs.yf
-    # log1p keeps the derivatives finite at very large means, where
-    # reverse-mode AD of `log(φ / (μ + φ))` underflows to zero.
-    return sum(@. loggamma(y + φ) - φ * log1p(μ / φ) - y * log1p(φ / μ)) -
-        length(y) * loggamma(φ) - obs.log_factorials
+function _latent(l::BackcalcLatent, θ, s)
+    exp_noise = exp.(_state_path(l.state, θ.level, θ.gp_w, θ.bp_w))
+    all_infections = if l.prior == bc_infections
+        1.0e-5 .+ l.shifted_cases .* exp_noise
+    elseif l.prior == bc_none
+        1.0e-5 .+ exp_noise
+    else  # bc_growth_rate
+        first_infections = 1.0e-5 + l.shifted_cases[1] * exp_noise[1]
+        vcat(first_infections, first_infections .* cumprod(exp_noise[2:end]))
+    end
+    seed = all_infections[1:l.seeding_time]
+    infections = all_infections[(l.seeding_time + 1):end]
+    # Rt as the infections over their infectiousness, smoothed by a centred
+    # moving average. No depletion adjustment in back-calculation.
+    raw_R = infections ./
+        (1.0e-5 .+ pressure(Recurrence(θ.gt_pmf), infections; history = seed))
+    R = window_sums(raw_R, l.window_starts, l.window_ends) ./ l.window_widths
+    return (; infections, seed, R, R_adjusted = R, log_R = log.(R))
 end
 
-"""
-    _poisson_loglik(obs, reports)
+# The gain of the delay convolution: day-of-week effect and fraction
+# observed.
+_obs_gain(::Nothing, effect, frac) = _frac_gain(frac)
+_obs_gain(w::WeekEffect, effect, frac) = effect[w.day] .* _frac_gain(frac)
+_frac_gain(::Nothing) = true
+_frac_gain(frac) = frac
 
-Log likelihood of the counts `obs` under Poisson(μ), with the means
-`reports` floored at 1e-6. Unlike `logpdf(Poisson(μ), y)`, a NaN mean gives a
-NaN log density, which the sampler rejects, rather than an error.
-"""
-function _poisson_loglik(obs::ObsData, reports::AbstractVector)
-    μ = _floored_means(obs, reports)
-    return sum(@. obs.yf * log(μ) - μ) - obs.log_factorials
+# Observed days scaled by the share of their reports made by the end of the
+# data, a fixed share or one from the sampled truncation PMF.
+_truncate(reports, ::Nothing, ::Nothing, n) = reports
+_truncate(reports, share::AbstractVector, ::Nothing, n) = _scale_first(reports, share)
+_truncate(reports, ::Nothing, pmf, n) = _scale_first(reports, _reported_share(pmf, n))
+_scale_first(x, share) = vcat(x[1:length(share)] .* share, x[(length(share) + 1):end])
+
+# Reports of days that are not reported are added to the next reported day.
+_accumulate(::Nothing, x) = x
+function _accumulate(a::Accumulation, x)
+    sums = window_sums(x, a.ends)
+    return [k == 0 ? zero(eltype(sums)) : sums[k] for k in a.slot]
 end
+
+_loglik(::NegBinObs, cases, reports, φ) = _negbin2_loglik(cases, reports, φ)
+_loglik(::PoissonObs, cases, reports, φ) = _poisson_loglik(cases, reports)
 
 # ── Observation scaling ──────────────────────────────────────────────────
 
@@ -675,14 +642,14 @@ end
 # `total_times` days. A non-stationary GP enters as the cumulative sum of
 # daily increments from 0; GP paths shorter than `total_times` hold their
 # last value. Both paths except the stationary GP are centred over the
-# first `n_observed` days.
+# first `n_observed` days. A term that is not used has no columns.
 function _rt_design(
         basis_matrix, stationary::Bool, total_times::Int, n_observed::Int,
         bp_n::Int, bps
     )
     centre(M) = M .- mean(M[1:n_observed, :]; dims = 1)
     gp = if isnothing(basis_matrix)
-        nothing
+        zeros(total_times, 0)
     else
         raw = stationary ? basis_matrix :
             vcat(zeros(1, size(basis_matrix, 2)), cumsum(basis_matrix; dims = 1))
@@ -693,7 +660,7 @@ function _rt_design(
         levels = vcat(zeros(1, bp_n), [Float64(j < i) for i in 1:bp_n, j in 0:(bp_n - 1)])
         centre(levels[bps, :])
     else
-        nothing
+        zeros(total_times, 0)
     end
     return (; gp, bp)
 end
@@ -1035,7 +1002,8 @@ function assemble_model(
         bp_cumsum = cumsum(data.breakpoints)
         vcat(bp_cumsum, fill(bp_cumsum[end], n_forecast))
     end
-    bp_n = maximum(bps)
+    # Back-calculation has no breakpoints.
+    bp_n = rt.use_rt ? maximum(bps) : 0
     bps = bps .+ 1
 
     # Empirical prior on initial infections: log(mean(first 7 cases))
@@ -1046,54 +1014,58 @@ function assemble_model(
         log(Statistics.mean(data.confirm[1:n_early]) + 1.0e-6)
     )
 
+    # Fixed parts of the observation model, computed once.
+    week = obs.week_effect ? WeekEffect(
+            mod1.(start_day .+ (0:(total_times - 1)), 7), obs.week_length
+        ) : nothing
+    # Accumulation is extended with reported days over the forecast.
+    accum_full = vcat(
+        data.accumulate[1:min(end, total_times)],
+        fill(false, max(total_times - length(data.accumulate), 0))
+    )
+    days = 1:total_times
+    half_window = div(backcalc.rt_window - 1, 2)
+    window_starts = max.(1, days .- half_window)
+    window_ends = min.(total_times, days .+ half_window)
+    latent = if rt.use_rt
+        design = _rt_design(basis_matrix, stationary, total_times, n_times, bp_n, bps)
+        RenewalLatent(
+            LatentState(design.gp, design.bp), seeding_time,
+            rt.pop_period == pop_all ? 0 : clamp(n_times + fixed_offset, 0, total_times),
+            rt.pop_floor
+        )
+    else
+        noise_times = seeding_time + total_times
+        BackcalcLatent(
+            LatentState(
+                something(basis_matrix, zeros(noise_times, 0)), zeros(noise_times, 0)
+            ),
+            seeding_time, shifted_cases, backcalc.prior, window_starts, window_ends,
+            window_ends .- window_starts .+ 1
+        )
+    end
+
     model = infections_model(
         ObsData(data.confirm),
         rt.pop isa Distribution ? 0.0 : Float64(rt.pop),
         rt.pop isa Distribution ? rt.pop : nothing,
         (;
-            gt_pmf = gt_pmf,
-            delay_pmf = delay_pmf,
-            n_times = n_times,
-            n_forecast = n_forecast,
-            seeding_time = seeding_time,
-            initial_infections_guess = initial_infections_guess,
-            hsgp_basis_matrix = basis_matrix,
-            use_rt = rt.use_rt,
-            use_gp = use_gp,
-            gp_n_basis = gp_n_basis,
-            gp_boundary = gp_boundary,
-            gp_kernel = gp.kernel,
-            gp_matern_order = gp.matern_order,
-            gp_on = rt.gp_on,
-            n_noise_terms = noise_terms,
-            use_week_effect = obs.week_effect,
-            week_length = obs.week_length,
-            start_day = start_day,
-            obs_family = obs.family,
-            use_obs_scale = use_obs_scale,
-            accumulate = data.accumulate,
-            pop_period = rt.pop_period,
-            pop_floor = rt.pop_floor,
-            pop_start = n_times + fixed_offset,
-            rt_prior = _positive_prior(rt.prior),
-            gp_alpha_prior = gp.alpha,
-            gp_ls_prior = gp.ls,
-            obs_dispersion_prior = obs.dispersion,
-            obs_scale_prior = obs_scale_prior,
-            gt = gt,
-            delay = delay,
-            trunc_pmf = trunc_pmf,
-            trunc = trunc,
-            obs_weight = obs.likelihood ? obs.weight : 0.0,
-            bp_n = bp_n,
-            bps = bps,
-            shifted_cases = shifted_cases,
-            backcalc_prior = backcalc.prior,
-            backcalc_rt_half_window = div(backcalc.rt_window - 1, 2),
-            rt_design = _rt_design(
-                rt.use_rt ? basis_matrix : nothing, stationary, total_times,
-                n_times, bp_n, bps
-            ),
+            gt_pmf, delay_pmf, n_times, initial_infections_guess, latent,
+            use_gp, gp_n_basis, gp_boundary, gp_kernel = gp.kernel,
+            gp_matern_order = gp.matern_order, n_noise_terms = noise_terms,
+            week, family = _obs_family(obs.family),
+            accumulate = any(accum_full) ? Accumulation(accum_full) : nothing,
+            rt_prior = _positive_prior(rt.prior), gp_alpha_prior = gp.alpha,
+            gp_ls_prior = gp.ls, obs_dispersion_prior = obs.dispersion,
+            obs_scale_prior, gt, delay, trunc,
+            # A fixed truncation's share of reports made by the end of the
+            # data; an uncertain one is sampled.
+            trunc_share = isnothing(trunc_pmf) ? nothing :
+                _reported_share(trunc_pmf, n_times),
+            obs_weight = obs.likelihood ? obs.weight : 0.0, bp_n,
+            # Kept for inspection: the breakpoint of each day and the day
+            # depletion starts.
+            bps, pop_start = n_times + fixed_offset,
         )
     )
 
@@ -1346,22 +1318,4 @@ function _extract_uncertain(d::CompositeDelay)
 end
 function _extract_uncertain(d)
     return UncertainDistribution[]
-end
-
-function _apply_accumulation(
-        expected::AbstractVector, accumulate::AbstractVector{Bool}, n::Int
-    )
-    buf = zero(eltype(expected))
-    return [
-        begin
-            buf = buf + expected[t]
-            if !accumulate[t]
-                out = buf
-                buf = zero(eltype(expected))
-                out
-            else
-                zero(eltype(expected))
-            end
-        end for t in 1:n
-    ]
 end
