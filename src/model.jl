@@ -1079,7 +1079,9 @@ function assemble_model(
             start_day = start_day,
             obs_family = obs.family,
             use_obs_scale = use_obs_scale,
-            accumulate = data.accumulate,
+            accumulate = _forecast_accumulate(
+                data.accumulate, forecast.horizon, forecast.accumulate
+            ),
             pop_period = rt.pop_period,
             pop_floor = rt.pop_floor,
             pop_start = n_times + fixed_offset,
