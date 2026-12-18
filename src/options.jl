@@ -5,7 +5,7 @@
 
 # ── Enums for type-safe option values ────────────────────────────────────
 
-@enum GPKernel matern se periodic
+@enum GPKernel matern se ou periodic
 @enum ObsFamily negbin poisson
 @enum ForecastMode latest project estimate
 @enum GPTarget gp_Rt gp_R0
@@ -18,7 +18,8 @@
 
 Kernel of the approximate Gaussian process, passed as `kernel` to
 [`gp_opts`](@ref). Values: [`matern`](@ref) (Matérn kernel, the default),
-[`se`](@ref) (squared exponential) and [`periodic`](@ref).
+[`se`](@ref) (squared exponential), [`ou`](@ref) (Ornstein-Uhlenbeck) and
+[`periodic`](@ref).
 """
 GPKernel
 
@@ -51,6 +52,22 @@ gp_opts(kernel = se)
 ```
 """
 se
+
+"""
+    ou
+
+Ornstein-Uhlenbeck kernel for the Gaussian process (a [`GPKernel`](@ref)
+value), the Matérn kernel of order 1/2. [`gp_opts`](@ref) sets
+`matern_order = 0.5` for it.
+
+# Examples
+
+```julia
+using EpiNow2
+gp_opts(kernel = ou)
+```
+"""
+ou
 
 """
     periodic
@@ -549,8 +566,11 @@ to the estimation functions to switch the Gaussian process off.
   21 and standard deviation 7, truncated at 60.
 - `alpha`: prior on the magnitude, roughly the expected standard deviation
   of the process. Defaults to a half-normal with standard deviation 0.01.
-- `kernel`: a [`GPKernel`](@ref): `matern` (default), `se` or `periodic`.
-- `matern_order`: order of the Matérn kernel: 0.5, 1.5 (default) or 2.5.
+- `kernel`: a [`GPKernel`](@ref): `matern` (default), `se`, `ou` or
+  `periodic`.
+- `matern_order`: order of the Matérn kernel: 0.5, 1.5 (default) or 2.5. Only
+  used when `kernel` is `matern`. It is set to `Inf` for `se` and 0.5 for
+  `ou`. Other orders give a warning and are not supported by the model.
 - `w0`: fundamental frequency of the periodic kernel (default 1.0).
 
 # Returns
@@ -563,7 +583,14 @@ using EpiNow2
 gp_opts(basis_prop = 0.1, kernel = se)
 ```
 """
-gp_opts(; kwargs...) = GPOpts(; kwargs...)
+function gp_opts(; kernel::GPKernel = matern, matern_order = 1.5, kwargs...)
+    order = kernel == se ? Inf : kernel == ou ? 0.5 : Float64(matern_order)
+    if kernel == matern && !(isinf(order) || order in (0.5, 1.5, 2.5))
+        @warn "Uncommon Matern kernel order supplied. " *
+            "Use one of 0.5, 1.5 or 2.5."
+    end
+    return GPOpts(; kernel, matern_order = order, kwargs...)
+end
 
 # ── Observation model ────────────────────────────────────────────────────
 

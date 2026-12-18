@@ -47,7 +47,7 @@ using Mooncake: Mooncake
 using PrecompileTools: @compile_workload, @setup_workload
 using Random: Random
 using ReverseDiff: ReverseDiff
-using SpecialFunctions: besseli, digamma, loggamma
+using SpecialFunctions: besselix, digamma, loggamma
 using Statistics: Statistics, mean, median, quantile, std
 using Turing: Turing, @model, @varname, InitFromParams, InitFromPrior,
     MCMCThreads, NUTS, filldist
@@ -61,7 +61,7 @@ export NonParametricDist, UncertainDistribution, DelayDistribution,
 export discretise, convolve_pmfs
 
 # ── Enums ──────────────────────────────────────────────────────────────
-export GPKernel, matern, se, periodic
+export GPKernel, matern, se, ou, periodic
 export ObsFamily, negbin, poisson
 export ForecastMode, latest, project, estimate
 export GPTarget, gp_Rt, gp_R0

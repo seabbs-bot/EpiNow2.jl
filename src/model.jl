@@ -73,6 +73,12 @@ are chosen from the lengthscale prior so that lengthscales between its 5% and
 95% quantiles are approximated well, as in R's `gp_basis_settings()`.
 """
 function gp_basis_settings(gp::GPOpts, n::Int)
+    n < 2 && throw(
+        ArgumentError(
+            "The Gaussian process has fewer than two time points to vary " *
+                "over. Check the `future` setting."
+        )
+    )
     S = gp_half_range(n)
     is_periodic = gp.kernel == periodic
     constants = gp_approx_constants(gp.kernel, gp.matern_order)
@@ -192,18 +198,18 @@ end
 
 Diagonal spectral density for periodic kernel.
 Uses modified Bessel function of the first kind.
-Matches Stan: `q[j] = exp(log(alpha) + 0.5*(log(2) - a + log_besselI(j, a)))`.
+Matches Stan: `q[j] = exp(log(alpha) + 0.5*(log(2) - a + log_besselI(j, a)))`,
+evaluated with the scaled Bessel function for stability.
 Returns vector of length 2*n_basis (cos + sin components).
 """
 function diagSPD_Periodic(alpha, rho, n_basis)
     a = 1.0 / rho^2
+    # log(besseli(j, a)) - a = log(besselix(j, a)), which cannot overflow
+    # for the large `a` of short lengthscales (as Stan's
+    # `log_modified_bessel_first_kind`).
     q = [
-        exp(
-            log(alpha) + 0.5 * (
-                log(2.0) - a +
-                    log(besseli(j, a))
-            )
-        ) for j in 1:n_basis
+        exp(log(alpha) + 0.5 * (log(2.0) + log(besselix(j, a))))
+            for j in 1:n_basis
     ]
     return vcat(q, q)
 end
@@ -241,7 +247,7 @@ function hsgp_coefficients(
     )
     return if kernel == se
         diagSPD_EQ(alpha, rho, boundary, n_basis)
-    elseif kernel == matern
+    elseif kernel in (matern, ou)
         if matern_order ≈ 0.5
             diagSPD_Matern12(alpha, rho, boundary, n_basis)
         elseif matern_order ≈ 1.5
