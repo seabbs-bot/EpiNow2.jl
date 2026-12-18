@@ -208,7 +208,7 @@ Base.:+(a::DelayDistribution, b::CompositeDelay) =
 # ── Discretisation ───────────────────────────────────────────────────────
 
 """
-    discretise(d::Distribution; max = nothing, cdf_cutoff = 0.001) -> NonParametricDist
+    discretise(d::Distribution; max = nothing, cdf_max = 0.999) -> NonParametricDist
 
 Discretise a continuous distribution into a probability mass function using
 double interval censoring (matching R's `discretise()`). The result is a
@@ -221,9 +221,10 @@ The PMF is 0-indexed: `pmf[1]` = P(delay = 0), `pmf[2]` = P(delay = 1), etc.
 
 # Keyword Arguments
 - `max`: number of delays covered (delays 0 to `max - 1`). If `nothing`
-  (default), it is the `1 - cdf_cutoff` quantile of `d`, rounded up.
-- `cdf_cutoff`: tail probability dropped when `max` is not given (default
-  0.001).
+  (default), it is the `cdf_max` quantile of `d`, rounded up.
+- `cdf_max`: CDF level kept when `max` is not given (default 0.999), as
+  `cdf_max` in R's `discretise()`.
+- `cdf_cutoff`: deprecated. A value `x` is equivalent to `cdf_max = 1 - x`.
 
 # Examples
 
@@ -239,13 +240,21 @@ discretise(LogNormal(1.0, 0.5); max = 14) + discretise(LogNormal(0.5, 0.3); max 
 function discretise(
         d::Distribution;
         max::Union{Int, Nothing} = nothing,
-        cdf_cutoff::Float64 = 0.001
+        cdf_max::Float64 = 0.999,
+        cdf_cutoff::Union{Float64, Nothing} = nothing
     )
+    if !isnothing(cdf_cutoff)
+        Base.depwarn(
+            "`cdf_cutoff` is deprecated; use `cdf_max = 1 - cdf_cutoff`.",
+            :discretise; force = true
+        )
+        cdf_max = 1.0 - cdf_cutoff
+    end
     max_val = if !isnothing(max)
         max
     else
         # `max_val` counts delays, including the one at the quantile
-        Int(ceil(quantile(d, 1.0 - cdf_cutoff))) + 1
+        Int(ceil(quantile(d, cdf_max))) + 1
     end
 
     pmf = discretise_ad(d, max_val)

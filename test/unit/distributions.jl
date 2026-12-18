@@ -327,3 +327,15 @@ end
         @test ForwardDiff.jacobian(pmf, x) ≈ finite atol = 1.0e-7
     end
 end
+
+@testitem "discretise cdf_max replaces the deprecated cdf_cutoff" setup = [TestSetup] begin
+    d = LogNormal(1.6, 0.5)
+    expected = discretise(d; max = Int(ceil(quantile(d, 0.99))) + 1).pmf
+    @test discretise(d; cdf_max = 0.99).pmf == expected
+    # The default keeps the 0.999 quantile
+    @test discretise(d).pmf == discretise(d; cdf_max = 0.999).pmf
+    # The old argument still works, as 1 - x, with a deprecation warning
+    @test_logs (:warn, r"cdf_cutoff") match_mode = :any begin
+        @test discretise(d; cdf_cutoff = 0.01).pmf == expected
+    end
+end
