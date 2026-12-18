@@ -27,9 +27,11 @@ Turing = "fce5fe82-541a-59a6-adf8-730c64b5f9a0"
 
 [weakdeps]
 CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
+Pathfinder = "b1d3bc72-d0e7-4279-b92f-7fa5d6d2d454"
 
 [extensions]
 EpiNow2CairoMakieExt = "CairoMakie"
+EpiNow2PathfinderExt = "Pathfinder"
 
 [compat]
 ADTypes = "1"
@@ -46,6 +48,7 @@ ForwardDiff = "1"
 LinearAlgebra = "1"
 LogDensityProblems = "2"
 Mooncake = "0.5.61"
+Pathfinder = "0.10.7"
 PrecompileTools = "1"
 Random = "1"
 ReverseDiff = "1"

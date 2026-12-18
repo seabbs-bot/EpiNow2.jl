@@ -11,7 +11,7 @@
 @enum GPTarget gp_Rt gp_R0
 @enum PopPeriod pop_forecast pop_all
 @enum BackcalcPrior bc_infections bc_none bc_growth_rate
-@enum InferenceSampler nuts
+@enum InferenceSampler nuts vb laplace pathfinder
 
 """
     GPKernel
@@ -319,15 +319,19 @@ bc_growth_rate
     InferenceSampler
 
 Sampler used for inference, passed as `sampler` to
-[`inference_opts`](@ref). The only value is [`nuts`](@ref).
+[`inference_opts`](@ref). Values: [`nuts`](@ref) (the default),
+[`vb`](@ref), [`laplace`](@ref) and `pathfinder`, as R's `stan_opts(method)`
+of `"sampling"`, `"vb"`, `"laplace"` and `"pathfinder"`.
+Symbols (`:nuts`, `:vb`, `:laplace`, `:pathfinder`) are also accepted.
+`pathfinder` is not exported to avoid clashing with Pathfinder.jl, and
+needs `using Pathfinder`.
 """
 InferenceSampler
 
 """
     nuts
 
-The No-U-Turn sampler (an [`InferenceSampler`](@ref) value), the default and
-only sampler.
+The No-U-Turn sampler (an [`InferenceSampler`](@ref) value), the default.
 
 # Examples
 
@@ -337,6 +341,23 @@ inference_opts(sampler = nuts)
 ```
 """
 nuts
+
+"""
+    vb
+
+Mean-field automatic differentiation variational inference (an
+[`InferenceSampler`](@ref) value), as `stan_opts(method = "vb")` in R.
+"""
+vb
+
+"""
+    laplace
+
+Laplace approximation (an [`InferenceSampler`](@ref) value): a normal
+distribution at the posterior mode in the unconstrained space, with the
+covariance from the inverse Hessian, as `stan_opts(method = "laplace")` in R.
+"""
+laplace
 
 # ── Generation time ──────────────────────────────────────────────────────
 
@@ -720,7 +741,8 @@ forecast_opts(; kwargs...) = ForecastOpts(; kwargs...)
 
 """
     InferenceOpts(; sampler, samples, warmup, chains, seed, target_acceptance,
-                  max_treedepth, progress, adtype)
+                  max_treedepth, progress, adtype, init_method, iter,
+                  num_paths)
 
 Turing.jl inference options. Construct with [`inference_opts`](@ref).
 """
@@ -734,19 +756,27 @@ Base.@kwdef struct InferenceOpts
     max_treedepth::Int = 12
     progress::Bool = true
     adtype::ADTypes.AbstractADType = ADTypes.AutoForwardDiff()
+    init_method::Symbol = :prior
+    iter::Int = 2000
+    num_paths::Int = 4
 end
 
 """
     inference_opts(; sampler = nuts, samples = 2000, warmup = 500, chains = 4,
                    seed = nothing, target_acceptance = 0.9,
                    max_treedepth = 12, progress = true,
-                   adtype = AutoForwardDiff())
+                   adtype = AutoForwardDiff(), init_method = :prior,
+                   iter = 2000, num_paths = 4)
 
 Options for the Turing.jl inference backend, in place of EpiNow2's
 `stan_opts()`.
 
 # Keyword Arguments
-- `sampler`: the sampler, an [`InferenceSampler`](@ref) (only `nuts`).
+- `sampler`: the inference method, an [`InferenceSampler`](@ref) or its
+  symbol (`:nuts`, `:vb`, `:laplace` or `:pathfinder`), as R's
+  `stan_opts(method)`. Whatever the method, `samples` draws are returned
+  in a single chain for `vb`, `laplace` and `pathfinder`, and the results
+  have the same form as for NUTS.
 - `samples`: total number of posterior samples across all chains (default
   2000), as in R; each chain draws `ceil(samples / chains)`.
 - `warmup`: number of warmup (adaptation) iterations per chain (default
@@ -767,6 +797,14 @@ Options for the Turing.jl inference backend, in place of EpiNow2's
   `AutoReverseDiff(compile = true)` can fail with a `DomainError` when
   sampling moves outside the domain recorded on its tape. `AutoMooncake()`
   is also supported.
+- `init_method`: how NUTS is initialised, `:prior` (default) or
+  `:pathfinder` to start each chain from a Pathfinder draw, as R's
+  `stan_sampling_opts(init_method)`. Needs `using Pathfinder`.
+- `iter`: the maximum number of iterations of the optimiser (`laplace`,
+  `pathfinder`) or the number of steps of the optimiser of `vb`
+  (default 2000).
+- `num_paths`: the number of Pathfinder runs (default 4), used by
+  `sampler = :pathfinder` and `init_method = :pathfinder`.
 
 # Returns
 An `InferenceOpts` object.
@@ -778,7 +816,17 @@ using EpiNow2
 inference_opts(samples = 500, warmup = 250, chains = 2, seed = 1)
 ```
 """
-inference_opts(; kwargs...) = InferenceOpts(; kwargs...)
+function inference_opts(; sampler = nuts, kwargs...)
+    return InferenceOpts(; sampler = _inference_sampler(sampler), kwargs...)
+end
+
+_inference_sampler(s::InferenceSampler) = s
+function _inference_sampler(s::Symbol)
+    for v in instances(InferenceSampler)
+        Symbol(v) == s && return v
+    end
+    throw(ArgumentError("`sampler` must be one of $(Symbol.(instances(InferenceSampler)))"))
+end
 
 # ── Secondary model ──────────────────────────────────────────────────────
 
