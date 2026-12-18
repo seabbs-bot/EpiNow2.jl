@@ -485,7 +485,7 @@ function build_result(
     rt_df = _summarise_gq(fit, :R, dates, CrIs)
     rt_unadjusted = _summarise_gq(fit, :R_unadjusted, dates, CrIs)
 
-    growth_rate = _compute_growth_rate(fit, dates, CrIs)
+    growth_rate = _compute_growth_rate(fit, dates, CrIs, args)
 
     return EstimateInfectionsResult(
         fit, args, data,
@@ -615,7 +615,8 @@ function _matrix_to_summary(
 end
 
 function _compute_growth_rate(
-        fit::EpiNow2Fit, dates::Vector{Date}, CrIs::Vector{Float64}
+        fit::EpiNow2Fit, dates::Vector{Date}, CrIs::Vector{Float64},
+        args::EstimateInfectionsArgs
     )
     gqs = fit.generated_quantities
 
@@ -624,10 +625,18 @@ function _compute_growth_rate(
     n_times = length(first(gqs)[:infections])
     n_dates = min(n_times, length(dates))
 
-    inf = stack(gq -> Float64.(gq[:infections][1:n_dates]), gqs)
-    mat = diff(log.(max.(inf, 1.0e-10)); dims = 1)
-
-    return _matrix_to_summary(mat, dates[2:n_dates], CrIs)
+    method = args.rt.growth_method
+    gt_pmf = method == growth_infections ? Float64[] :
+        _drop_zero_delay(
+            _discretise_at_prior_means(args.generation_time.dist).pmf
+        )
+    mat = stack(
+        gq -> _growth_draw(Float64.(gq[:infections][1:n_dates]), gt_pmf, method),
+        gqs
+    )
+    # Undefined (NaN) growth rates are left out rather than summarised as 0.
+    defined = findall(!isnan, view(mat, :, 1))
+    return _matrix_to_summary(mat[defined, :], dates[2:n_dates][defined], CrIs)
 end
 
 function _samples_to_quantiles(samples::DataFrame, CrIs::Vector{Float64})

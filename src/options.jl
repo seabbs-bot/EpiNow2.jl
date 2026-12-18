@@ -10,6 +10,7 @@
 @enum ForecastMode latest project estimate
 @enum GPTarget gp_Rt gp_R0
 @enum PopPeriod pop_forecast pop_all
+@enum GrowthMethod growth_infections growth_infectiousness
 @enum BackcalcPrior bc_infections bc_none bc_growth_rate
 @enum InferenceSampler nuts
 
@@ -260,6 +261,50 @@ rt_opts(pop = 1.0e6, pop_period = pop_all)
 pop_all
 
 """
+    GrowthMethod
+
+How growth rates are computed from the infections, passed as `growth_method`
+to [`rt_opts`](@ref). Values: [`growth_infections`](@ref) (the default) and
+[`growth_infectiousness`](@ref). R takes the strings `"infections"` and
+`"infectiousness"`, and `rt_opts` accepts those, or the symbols, as well.
+"""
+GrowthMethod
+
+"""
+    growth_infections
+
+Growth rate as the log derivative of new infections (a
+[`GrowthMethod`](@ref) value), the default.
+
+# Examples
+
+```julia
+using EpiNow2
+rt_opts(growth_method = growth_infections)
+```
+"""
+growth_infections
+
+"""
+    growth_infectiousness
+
+Growth rate as the log derivative of the infectiousness, the convolution of
+past infections with the generation time, shifted back by the mean
+generation time (a [`GrowthMethod`](@ref) value). This follows Parag et al.
+(2022) and matches Rt better in time and is more stable. The most recent
+growth rates, as many as the rounded mean generation time, are undefined and
+left out of the summary.
+
+# Examples
+
+```julia
+using EpiNow2
+rt_opts(growth_method = growth_infectiousness)
+```
+"""
+growth_infectiousness
+
+"""
     BackcalcPrior
 
 Prior used when deconvolving without an Rt model, passed as `prior` to
@@ -351,7 +396,8 @@ Base.@kwdef struct GTOpts
 end
 
 """
-    gt_opts(dist = Dirac(1.0); weight_prior = true)
+    gt_opts(dist = Dirac(1.0); weight_prior = true, default_cdf_max = 0.999,
+            default_cdf_cutoff = nothing)
 
 Generation time distribution options.
 
@@ -367,6 +413,13 @@ Generation time distribution options.
   weighted by the number of observations, approximately placing an
   independent prior at each time step. If `false`, they are treated as a
   single parameter.
+- `default_cdf_max`: CDF level (default 0.999) that a distribution without
+  a maximum is trimmed to, as in R, where this is the global option
+  `EpiNow2.cdf_max`. Distributions that already have a finite maximum are
+  left alone, with a warning if this was set. Uncertain distributions are
+  not changed.
+- `default_cdf_cutoff`: deprecated. A value `x` is equivalent to
+  `default_cdf_max = 1 - x`.
 
 # Returns
 A `GTOpts` object.
@@ -378,8 +431,18 @@ using EpiNow2
 gt_opts(example_generation_time())
 ```
 """
-gt_opts(dist::Union{DelayDistribution, CompositeDelay} = Dirac(1.0); kwargs...) =
-    GTOpts(; dist, kwargs...)
+function gt_opts(
+        dist::Union{DelayDistribution, CompositeDelay} = Dirac(1.0);
+        weight_prior::Bool = true, default_cdf_max = nothing,
+        default_cdf_cutoff = nothing
+    )
+    cdf_max, cdf_max_set = _resolve_cdf_max(
+        default_cdf_max, default_cdf_cutoff, :gt_opts
+    )
+    return GTOpts(;
+        dist = _apply_default_cdf_max(dist, cdf_max, cdf_max_set), weight_prior
+    )
+end
 
 # ── Reporting delays ─────────────────────────────────────────────────────
 
@@ -394,7 +457,8 @@ Base.@kwdef struct DelayOpts
 end
 
 """
-    delay_opts(dist = Dirac(0.0); weight_prior = true)
+    delay_opts(dist = Dirac(0.0); weight_prior = true, default_cdf_max = 0.999,
+               default_cdf_cutoff = nothing)
 
 Delay distribution options, for the delays between infection and report.
 
@@ -408,6 +472,13 @@ Delay distribution options, for the delays between infection and report.
 - `weight_prior`: if `true` (default), priors on the parameters of `dist` are
   weighted by the number of observations; if `false` they are treated as a
   single parameter.
+- `default_cdf_max`: CDF level (default 0.999) that a distribution without
+  a maximum is trimmed to, as in R, where this is the global option
+  `EpiNow2.cdf_max`. Distributions that already have a finite maximum are
+  left alone, with a warning if this was set. Uncertain distributions are
+  not changed.
+- `default_cdf_cutoff`: deprecated. A value `x` is equivalent to
+  `default_cdf_max = 1 - x`.
 
 # Returns
 A `DelayOpts` object.
@@ -419,8 +490,18 @@ using EpiNow2
 delay_opts(example_incubation_period() + example_reporting_delay())
 ```
 """
-delay_opts(dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0); kwargs...) =
-    DelayOpts(; dist, kwargs...)
+function delay_opts(
+        dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0);
+        weight_prior::Bool = true, default_cdf_max = nothing,
+        default_cdf_cutoff = nothing
+    )
+    cdf_max, cdf_max_set = _resolve_cdf_max(
+        default_cdf_max, default_cdf_cutoff, :delay_opts
+    )
+    return DelayOpts(;
+        dist = _apply_default_cdf_max(dist, cdf_max, cdf_max_set), weight_prior
+    )
+end
 
 # ── Truncation ───────────────────────────────────────────────────────────
 
@@ -435,7 +516,8 @@ Base.@kwdef struct TruncOpts
 end
 
 """
-    trunc_opts(dist = Dirac(0.0); weight_prior = false)
+    trunc_opts(dist = Dirac(0.0); weight_prior = false, default_cdf_max = 0.999,
+               default_cdf_cutoff = nothing)
 
 Right-truncation distribution options.
 
@@ -448,6 +530,13 @@ Right-truncation distribution options.
 - `weight_prior`: if `true`, priors on the truncation parameters are weighted
   by the number of observations; if `false` (default) they are treated as a
   single parameter.
+- `default_cdf_max`: CDF level (default 0.999) that a distribution without
+  a maximum is trimmed to, as in R, where this is the global option
+  `EpiNow2.cdf_max`. Distributions that already have a finite maximum are
+  left alone, with a warning if this was set. Uncertain distributions are
+  not changed.
+- `default_cdf_cutoff`: deprecated. A value `x` is equivalent to
+  `default_cdf_max = 1 - x`.
 
 # Returns
 A `TruncOpts` object.
@@ -459,14 +548,24 @@ using EpiNow2
 trunc_opts(discretise(example_reporting_delay(); max = 10))
 ```
 """
-trunc_opts(dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0); kwargs...) =
-    TruncOpts(; dist, kwargs...)
+function trunc_opts(
+        dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0);
+        weight_prior::Bool = false, default_cdf_max = nothing,
+        default_cdf_cutoff = nothing
+    )
+    cdf_max, cdf_max_set = _resolve_cdf_max(
+        default_cdf_max, default_cdf_cutoff, :trunc_opts
+    )
+    return TruncOpts(;
+        dist = _apply_default_cdf_max(dist, cdf_max, cdf_max_set), weight_prior
+    )
+end
 
 # ── Reproduction number ─────────────────────────────────────────────────
 
 """
-    RtOpts(; prior, use_rt, rw, future, fixed_from, gp_on, pop, pop_period,
-           pop_floor)
+    RtOpts(; prior, use_rt, rw, use_breakpoints, future, fixed_from, gp_on,
+           pop, pop_period, pop_floor, growth_method)
 
 Options for the time-varying reproduction number. Construct with
 [`rt_opts`](@ref).
@@ -475,18 +574,21 @@ Base.@kwdef struct RtOpts{P <: Union{Float64, Distribution}}
     prior::Distribution = LogNormal(_moments_to_lognormal(1.0, 1.0)...)
     use_rt::Bool = true
     rw::Int = 0
+    use_breakpoints::Bool = true
     future::ForecastMode = latest
     fixed_from::Union{Int, Nothing} = nothing
     gp_on::GPTarget = gp_Rt
     pop::P = 0.0
     pop_period::PopPeriod = pop_forecast
     pop_floor::Float64 = 1.0
+    growth_method::GrowthMethod = growth_infections
 end
 
 """
-    rt_opts(; prior, use_rt = true, rw = 0, future = latest, fixed_from = nothing,
-            gp_on = gp_Rt, pop = 0.0, pop_period = pop_forecast,
-            pop_floor = 1.0)
+    rt_opts(; prior, use_rt = true, rw = 0, use_breakpoints = true,
+            future = latest, fixed_from = nothing, gp_on = gp_Rt, pop = 0.0,
+            pop_period = pop_forecast, pop_floor = 1.0,
+            growth_method = growth_infections)
 
 Time-varying reproduction number options.
 
@@ -500,6 +602,10 @@ Time-varying reproduction number options.
   walk, 7 a weekly random walk. The random walk is combined with the Gaussian
   process unless `gp = nothing` is passed to the estimation function, as in
   R.
+- `use_breakpoints`: should the `breakpoints` column of the data be used
+  (default `true`)? Breakpoints add a random walk step to Rt on the days
+  marked 1. A non-zero `rw` sets its own breakpoints, so it forces this to
+  `true`, as in R.
 - `future`: how Rt is treated beyond the data, a [`ForecastMode`](@ref):
   `latest` (default), `project` or `estimate`.
 - `fixed_from`: when `future = estimate`, the number of days before the end
@@ -515,6 +621,11 @@ Time-varying reproduction number options.
   [`PopPeriod`](@ref): `pop_forecast` (default) or `pop_all`.
 - `pop_floor`: minimum susceptible population used when adjusting for
   depletion, to keep it numerically stable (default 1.0).
+- `growth_method`: how growth rates are computed, a
+  [`GrowthMethod`](@ref): [`growth_infections`](@ref) (default, the log
+  derivative of new infections) or [`growth_infectiousness`](@ref) (the log
+  derivative of the infectiousness, shifted by the mean generation time).
+  R's strings `"infections"` and `"infectiousness"` are accepted too.
 
 # Returns
 An `RtOpts` object.
@@ -526,7 +637,57 @@ using EpiNow2
 rt_opts(rw = 7)
 ```
 """
-rt_opts(; kwargs...) = RtOpts(; kwargs...)
+function rt_opts(;
+        rw::Integer = 0, use_breakpoints::Bool = true,
+        growth_method = growth_infections, kwargs...
+    )
+    return RtOpts(;
+        rw, use_breakpoints = use_breakpoints || rw > 0,
+        growth_method = _growth_method(growth_method), kwargs...
+    )
+end
+
+_growth_method(m::GrowthMethod) = m
+function _growth_method(m::Union{Symbol, AbstractString})
+    s = Symbol(m)
+    s == :infections && return growth_infections
+    s == :infectiousness && return growth_infectiousness
+    throw(
+        ArgumentError(
+            "`growth_method` must be \"infections\" or \"infectiousness\", " *
+                "got \"$s\""
+        )
+    )
+end
+
+"""
+Growth rates of one posterior draw of the infections, by `method`: the log
+difference of the infections, or of the infectiousness (the infections
+convolved with the generation time `gt_pmf`, from lag 1) shifted back by the
+rounded mean generation time, as in R's `calculate_growth()`. Entry `t` is the
+growth from day `t` to `t + 1`, so the last `mean_gen` entries of the second
+method are `NaN`. The seeding infections are not in `infections`, so the
+infectiousness of the first days omits them.
+"""
+function _growth_draw(
+        infections::AbstractVector, gt_pmf::AbstractVector, method::GrowthMethod
+    )
+    log_inf = log.(max.(infections, 1.0e-10))
+    method == growth_infections && return diff(log_inf)
+    n = length(infections)
+    mean_gen = round(Int, sum(i * p for (i, p) in enumerate(gt_pmf)))
+    infectiousness = [
+        sum(
+            gt_pmf[k] * infections[s - k + 1]
+                for k in 1:min(length(gt_pmf), s)
+        ) for s in 1:n
+    ]
+    growth = diff(log.(1.0e-5 .+ infectiousness))
+    shifted = fill(NaN, n - 1)
+    keep = n - 1 - mean_gen
+    keep > 0 && (shifted[1:keep] = growth[(1 + mean_gen):(n - 1)])
+    return shifted
+end
 
 # ── Gaussian process ─────────────────────────────────────────────────────
 
