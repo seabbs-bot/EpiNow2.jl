@@ -724,24 +724,34 @@ stock) it returns the running balance `prev − outflow + inflow`, i.e.
 occupancy. Both are floored at `eps` by `Transform(max, eps)`, so the stock
 never goes negative.
 """
-function calculate_secondary(
-        scaled_primary::AbstractVector,
-        conv_primary::AbstractVector,
-        cumulative::Bool,
-        historic::Bool,
-        primary_hist_additive::Bool,
-        current::Bool,
-        primary_current_additive::Bool;
-        eps::Real = 1.0e-6
+calculate_secondary(
+    scaled_primary::AbstractVector, conv_primary::AbstractVector,
+    cumulative::Bool, historic::Bool, primary_hist_additive::Bool,
+    current::Bool, primary_current_additive::Bool; eps::Real = 1.0e-6
+) = _expected_secondary(
+    SecondaryOpts(;
+        cumulative, historic, primary_hist_additive, current,
+        primary_current_additive
+    ),
+    scaled_primary, conv_primary; eps
+)
+
+# The expected secondary series of `sec` from a scaled primary series and its
+# delay convolution. Shared by the model, `simulate_secondary` and
+# `forecast_secondary`.
+function _expected_secondary(
+        sec::SecondaryOpts, scaled_primary::AbstractVector,
+        conv_primary::AbstractVector; eps::Real = 1.0e-6
     )
     sign(additive) = additive ? 1 : -1
-    hist_delta = (historic ? sign(primary_hist_additive) : 0) .* conv_primary
-    current_delta = (current ? sign(primary_current_additive) : 0) .*
+    hist_delta = (sec.historic ? sign(sec.primary_hist_additive) : 0) .*
+        conv_primary
+    current_delta = (sec.current ? sign(sec.primary_current_additive) : 0) .*
         scaled_primary
     # a stock carries its previous value (kernel 1), a flow does not (kernel 0).
     # Each term is followed by its own floor, as in R.
     stock = Recurrence(
-        [Float64(cumulative)];
+        [Float64(sec.cumulative)];
         modifiers = (
             Transform(+, TimeVarying(hist_delta)), Transform(max, eps),
             Transform(+, TimeVarying(current_delta)), Transform(max, eps),
@@ -754,51 +764,37 @@ end
 
 # ── Secondary observations model ─────────────────────────────────────────
 
+# `conv_primary` is the delay convolution of `primary` when the delay is
+# fixed (it is linear, so it scales with `frac`), and `nothing` otherwise.
+# `week_idx` is the day of the week of each day, or `nothing` without effects.
 @model function secondary_model(
-        primary::AbstractVector{Int},
+        primary::AbstractVector{<:Real},
+        conv_primary::Union{Nothing, AbstractVector{<:Real}},
         secondary::ObsData,
         delay::UncertainDelays,
         burn_in::Int,
         obs_family::ObsFamily,
-        # Secondary model structure flags
-        cumulative::Bool,
-        historic::Bool,
-        primary_hist_additive::Bool,
-        current::Bool,
-        primary_current_additive::Bool,
-        # Day-of-week
-        use_week_effect::Bool,
+        sec::SecondaryOpts,
+        week_idx::Union{Nothing, AbstractVector{Int}},
         week_length::Int,
-        start_day::Int,
-        # Frac prior
         frac_prior::Distribution
     )
     frac ~ frac_prior
-    n_total = length(primary)
+    scaled_primary = frac .* primary
 
-    delay_pmf = delay.fixed_pmf
-    if !isempty(delay.uncertain)
+    conv = if isnothing(conv_primary)
         delay_params ~ delay.prior
         Turing.@addlogprob! _prior_weight_logp(delay, delay_params)
-        delay_pmf = _delay_pmf(delay, delay_params)
+        Convolution(_delay_pmf(delay, delay_params))(scaled_primary)
+    else
+        frac .* conv_primary
     end
-    scaled_primary = frac .* Float64.(primary)
-    conv_primary = Convolution(delay_pmf)(scaled_primary)
-
-    # Calculate secondary using the shared calculate_secondary recursion
-    expected = calculate_secondary(
-        scaled_primary, conv_primary,
-        cumulative, historic, primary_hist_additive,
-        current, primary_current_additive
-    )
+    expected = _expected_secondary(sec, scaled_primary, conv)
 
     # Day-of-week effects
-    if use_week_effect
+    if !isnothing(week_idx)
         week_effect ~ Dirichlet(fill(1.0, week_length))
-        scaled_effect = week_effect .* week_length
-        expected = apply_day_of_week(
-            expected, scaled_effect, start_day, n_total
-        )
+        expected = expected .* (week_effect .* week_length)[week_idx]
     end
 
     if obs_family == negbin

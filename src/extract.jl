@@ -384,17 +384,13 @@ Returns `(nothing, dates)` when the field is absent (model variant).
 """
 function _gq_matrix(fit::EpiNow2Fit, field::Symbol, dates::Vector{Date})
     gqs = fit.generated_quantities
-    n_samples = length(gqs)
 
     haskey(first(gqs), field) || return (nothing, dates)
 
     n_times = length(first(gqs)[field])
     n_dates = min(n_times, length(dates))
 
-    mat = Matrix{Float64}(undef, n_dates, n_samples)
-    for (i, gq) in enumerate(gqs)
-        mat[:, i] = Float64.(gq[field][1:n_dates])
-    end
+    mat = stack(gq -> Float64.(gq[field][1:n_dates]), gqs)
     return (mat, dates[1:n_dates])
 end
 
@@ -436,15 +432,10 @@ function _draw_obs_predictive(
         phi_samples::Union{Nothing, AbstractVector}
     )
     rng = Random.MersenneTwister(0)
-    n_dates, n_samples = size(expected)
-    out = Matrix{Float64}(undef, n_dates, n_samples)
-    for i in 1:n_samples
+    return stack(axes(expected, 2)) do i
         overdisp = isnothing(phi_samples) ? nothing : phi_samples[i]
-        for t in 1:n_dates
-            out[t, i] = _draw_obs(rng, expected[t, i], family, overdisp)
-        end
+        [_draw_obs(rng, μ, family, overdisp) for μ in view(expected, :, i)]
     end
-    return out
 end
 
 """
@@ -491,19 +482,14 @@ function _compute_growth_rate(
         fit::EpiNow2Fit, dates::Vector{Date}, CrIs::Vector{Float64}
     )
     gqs = fit.generated_quantities
-    n_samples = length(gqs)
 
     !haskey(first(gqs), :infections) && return DataFrame()
 
     n_times = length(first(gqs)[:infections])
     n_dates = min(n_times, length(dates))
-    n_growth = n_dates - 1
 
-    mat = Matrix{Float64}(undef, n_growth, n_samples)
-    for (i, gq) in enumerate(gqs)
-        inf = Float64.(gq[:infections][1:n_dates])
-        mat[:, i] = diff(log.(max.(inf, 1.0e-10)))
-    end
+    inf = stack(gq -> Float64.(gq[:infections][1:n_dates]), gqs)
+    mat = diff(log.(max.(inf, 1.0e-10)); dims = 1)
 
     return _matrix_to_summary(mat, dates[2:n_dates], CrIs)
 end

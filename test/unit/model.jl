@@ -239,16 +239,16 @@ end
     R = fill(2.0, 6)
     seed = [10.0]
     free = EpiNow2.Recurrence(gt_pmf)(R; history = seed)
-    run = EpiNow2._depleted_renewal(gt_pmf, R, seed, 100.0, 1.0, 3)
+    run = EpiNow2._renewal(gt_pmf, R, seed; pop = 100.0, free_days = 3)
     @test run.y[1:3] ≈ free[1:3]
     @test all(run.y[4:end] .< free[4:end])
-    all_depleted = EpiNow2._depleted_renewal(gt_pmf, R, seed, 100.0, 1.0, 0)
+    all_depleted = EpiNow2._renewal(gt_pmf, R, seed; pop = 100.0)
     @test all_depleted.y[1] < free[1]
 end
 
 @testitem "the susceptible floor bounds draws from a spent pool" setup = [TestSetup] begin
     gt_pmf = [0.5, 0.5]
-    run = EpiNow2._depleted_renewal(gt_pmf, fill(3.0, 5), [10.0], 5.0, 1.0)
+    run = EpiNow2._renewal(gt_pmf, fill(3.0, 5), [10.0]; pop = 5.0)
     @test all(isfinite, run.y)
     # The draw is S (1 - exp(-v / S)) with S at the floor of 1.
     @test all(run.y .< 1.0)
