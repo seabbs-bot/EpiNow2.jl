@@ -351,26 +351,49 @@ prob_decrease(result::EpinowResult; kwargs...) =
     prob_decrease(result.estimates; kwargs...)
 
 """
-    simulate_infections(R_trajectory; generation_time, delays, obs,
-                        initial_infections = 100.0, pop = 0.0, seed = nothing)
+    simulate_infections(R_trajectory; generation_time, delays, truncation, obs,
+                        day_of_week_effect = nothing, initial_infections = 100.0,
+                        seeding_time = nothing, pop = 0.0,
+                        pop_period = pop_forecast, pop_floor = 1.0,
+                        seed = nothing)
 
 Simulate infections and reported cases from a given Rt trajectory. Infections
 follow the renewal equation deterministically; reports are then drawn from
-the observation model. No inference is done.
+the observation model. No inference is done. Arguments follow R's
+`simulate_infections()`.
 
 # Arguments
-- `R_trajectory`: a `DataFrame` with `:date` and `:R` columns.
+- `R_trajectory`: a `DataFrame` with `:date` and `:R` columns. Missing days
+  carry the last Rt forward, as in R.
 
 # Keyword Arguments
 - `generation_time`: generation time options from [`gt_opts`](@ref)
   (default: a lognormal with meanlog 1.6 and sdlog 0.5).
 - `delays`: delay options from [`delay_opts`](@ref) (default: no delay). The
   parameters must be fixed.
+- `truncation`: right truncation from [`trunc_opts`](@ref) (default: none).
+  Each day's reports are scaled by the share reported by the end of the
+  trajectory, so that simulated data look like data still being reported. The
+  parameters must be fixed.
 - `obs`: observation model options from [`obs_opts`](@ref) (default:
-  Poisson). With `negbin`, the overdispersion `phi` is fixed at 5.
+  Poisson). With `negbin`, the overdispersion `phi` is fixed at 5. A fixed
+  `scale` multiplies the reports.
+- `day_of_week_effect`: non-negative weights for each day of the week, from
+  the weekday of the first date (default: no effect). They are rescaled to
+  average one, as R does. The length must equal `obs.week_length`, or 1 when
+  `obs.week_effect` is `false`, so that a mismatch cannot silently change the
+  week.
 - `initial_infections`: number of infections on the last seeding day
   (default 100).
+- `seeding_time`: number of days of exponentially growing infections that
+  seed the renewal equation (default: one less than the generation time
+  length). Longer seeding gives the first days more infectiousness.
 - `pop`: susceptible population size for depletion; 0 (default) means none.
+- `pop_period`: [`pop_forecast`](@ref) (default) or [`pop_all`](@ref). As in
+  R, a simulation has no forecast period, so `pop_forecast` applies no
+  depletion and only `pop_all` depletes the trajectory.
+- `pop_floor`: lower bound on the susceptibles (default 1), which stops the
+  pool reaching zero.
 - `seed`: random seed, or `nothing` (default).
 
 # Returns
@@ -393,29 +416,49 @@ function simulate_infections(
         R_trajectory::DataFrame;
         generation_time::GTOpts = gt_opts(LogNormal(1.6, 0.5)),
         delays::DelayOpts = delay_opts(),
+        truncation::TruncOpts = trunc_opts(),
         obs::ObsOpts = obs_opts(family = poisson),
+        day_of_week_effect::Union{Nothing, AbstractVector{<:Real}} = nothing,
         initial_infections::Float64 = 100.0,
+        seeding_time::Union{Int, Nothing} = nothing,
         pop::Float64 = 0.0,
+        pop_period::PopPeriod = pop_forecast,
+        pop_floor::Float64 = 1.0,
         seed::Union{Int, Nothing} = nothing
+    )
+    initial_infections >= 0 || throw(
+        ArgumentError("`initial_infections` must be non-negative")
+    )
+    pop >= 0 || throw(ArgumentError("`pop` must be non-negative"))
+    pop_floor >= 0 || throw(ArgumentError("`pop_floor` must be non-negative"))
+    (pop_period == pop_all && pop == 0) && throw(
+        ArgumentError("`pop_period = pop_all` but `pop` is 0")
+    )
+    isnothing(seeding_time) || seeding_time >= 1 || throw(
+        ArgumentError("`seeding_time` must be at least 1")
     )
     !isnothing(seed) && Random.seed!(seed)
 
-    sorted = sort(R_trajectory, :date)
-    dates = Date.(sorted.date)
-    R_vals = Float64.(sorted.R)
+    dates, R_vals = _daily_series(R_trajectory.date, R_trajectory.R, :R)
+    all(>=(0), R_vals) || throw(ArgumentError("`R` must be non-negative"))
+    n = length(dates)
 
     gt_pmf = _drop_zero_delay(
         discretise(_require_fixed(generation_time.dist, "`generation_time`")).pmf
     )
     delay_pmf = discretise(_require_fixed(delays.dist, "`delays`")).pmf
-    gt_len = length(gt_pmf)
+    weekly = _simulation_week_effect(day_of_week_effect, obs, dates)
+    share = _truncation_share(truncation, n)
+    scale = _fixed_scale(obs.scale)
 
-    seeding_time = max(gt_len - 1, 1)
+    seeding_time = something(seeding_time, max(length(gt_pmf) - 1, 1))
     r = R_to_growth(R_vals[1], gt_pmf)
     initial = exponential_history(initial_infections, r, seeding_time)
 
-    new_infections = _renewal(gt_pmf, R_vals, initial; pop).y
+    free_days = pop_period == pop_all ? 0 : n
+    new_infections = _renewal(gt_pmf, R_vals, initial; pop, pop_floor, free_days).y
     expected_reports = Convolution(delay_pmf)(new_infections; history = initial)
+    expected_reports = scale .* share .* weekly .* expected_reports
 
     reports = if obs.family == negbin
         [
@@ -429,9 +472,58 @@ function simulate_infections(
     return DataFrame(date = dates, infections = new_infections, reports = reports)
 end
 
+# The days from the first to the last of `dates`, with `values` carried
+# forward over any gap (as R does for Rt) or, with `fill`, set to `fill`.
+function _daily_series(dates, values, name::Symbol; fill = nothing)
+    sorted = sortperm(Date.(dates))
+    d = Date.(dates)[sorted]
+    v = Float64.(values)[sorted]
+    all_dates = collect(d[1]:Day(1):d[end])
+    last_seen = searchsortedlast.(Ref(d), all_dates)
+    exact = d[last_seen] .== all_dates
+    out = isnothing(fill) ? v[last_seen] : ifelse.(exact, v[last_seen], fill)
+    return all_dates, out
+end
+
+# Weights for each of `dates` from `effect` (R's `day_of_week_effect`): one per
+# day of the week from the weekday of the first date, normalised to mean one.
+# A mismatch with the observation model's week errors, as in R.
+function _simulation_week_effect(effect, obs::ObsOpts, dates)
+    week = obs.week_effect ? obs.week_length : 1
+    if !isnothing(effect)
+        length(effect) == week || throw(
+            ArgumentError(
+                "`day_of_week_effect` has length $(length(effect)) but the " *
+                    "observation model expects a length of $week; set " *
+                    "`week_length` and `week_effect` in `obs_opts` to match"
+            )
+        )
+        (all(>=(0), effect) && sum(effect) > 0) || throw(
+            ArgumentError(
+                "`day_of_week_effect` must be non-negative with a positive sum"
+            )
+        )
+    end
+    weights = isnothing(effect) ? ones(week) : Float64.(effect) .* (week / sum(effect))
+    return weights[mod1.(Dates.dayofweek(dates[1]) .+ (0:(length(dates) - 1)), week)]
+end
+
+# The share of each day's reports made by the last day, for a fixed
+# truncation delay (ones without truncation).
+_truncation_share(truncation::TruncOpts, n::Int) = _reported_share(
+    discretise(_require_fixed(truncation.dist, "`truncation`")).pmf, n
+)
+
+# A fixed observation scale; simulation cannot draw an uncertain one.
+_fixed_scale(scale::Real) = Float64(scale)
+_fixed_scale(scale::Dirac) = Float64(scale.value)
+_fixed_scale(::Distribution) = throw(
+    ArgumentError("Cannot simulate from uncertain observation scaling; use a fixed `scale`")
+)
+
 """
-    forecast_infections(result, R_trajectory; generation_time, delays,
-                        CrIs = [0.2, 0.5, 0.9])
+    forecast_infections(result, R = nothing; generation_time, delays,
+                        CrIs = [0.2, 0.5, 0.9], samples = nothing)
 
 Forecast reported cases under a given Rt trajectory, starting from the
 infections in each posterior sample of a fitted model. Infections follow the
@@ -440,8 +532,14 @@ added.
 
 # Arguments
 - `result`: a fit from [`estimate_infections`](@ref) or [`epinow`](@ref).
-- `R_trajectory`: a `DataFrame` with `:date` and `:R` columns covering the
-  forecast period.
+- `R`: the reproduction numbers from the day after the data ends, as in R's
+  `forecast_infections()`. Either `nothing` (default), which re-uses the
+  posterior Rt over the horizon the model was fitted with; a numeric vector;
+  or a `DataFrame` with `:date` and `:R` (or R's `:value`) columns, and
+  optionally `:sample` to give each posterior sample its own trajectory.
+  `NaN` or `missing` entries keep the posterior Rt at that position, as R
+  keeps its `NA`s. Dates must follow on from the data; gaps carry the last
+  value forward.
 
 # Keyword Arguments
 - `generation_time`: generation time options from [`gt_opts`](@ref)
@@ -450,6 +548,9 @@ added.
 - `delays`: delay options from [`delay_opts`](@ref) (default: no delay).
   Uncertain parameters take their prior means.
 - `CrIs`: credible intervals to summarise (default `[0.2, 0.5, 0.9]`).
+- `samples`: number of posterior samples to forecast from. Fewer than the
+  posterior uses the first draws, more resamples them with replacement, as
+  in R. Default: all draws (or one per `sample` of `R`).
 
 # Returns
 A summary `DataFrame` of expected reports by date, with `mean`, `median`,
@@ -474,31 +575,121 @@ forecast_infections(fit, R; generation_time = gt, delays = delays)
 """
 function forecast_infections(
         result::EstimateInfectionsResult,
-        R_trajectory::DataFrame;
+        R = nothing;
         generation_time::GTOpts = gt_opts(LogNormal(1.6, 0.5)),
         delays::DelayOpts = delay_opts(),
-        CrIs::Vector{Float64} = [0.2, 0.5, 0.9]
+        CrIs::Vector{Float64} = [0.2, 0.5, 0.9],
+        samples::Union{Int, Nothing} = nothing
     )
-    sorted_R = sort(R_trajectory, :date)
-    forecast_dates = Date.(sorted_R.date)
-    R_vals = Float64.(sorted_R.R)
-    n_forecast = length(forecast_dates)
+    isnothing(samples) || samples >= 1 || throw(
+        ArgumentError("`samples` must be at least 1")
+    )
+    meta = result.fit.metadata
+    n_obs = length(meta.dates)
+    gqs = result.fit.generated_quantities
+    n_post = length(gqs)
+
+    # The posterior Rt over the fitted horizon, one row per posterior sample.
+    posterior_R = permutedims(
+        reduce(hcat, (Float64.(gq.R_unadjusted[(n_obs + 1):end]) for gq in gqs))
+    )
+    forecast_dates, R_mat, per_sample = _forecast_R(
+        R, posterior_R, meta.dates[end]
+    )
+
+    n = if per_sample
+        size(R_mat, 1)
+    else
+        something(samples, n_post)
+    end
+    draws = if per_sample || isnothing(samples) || samples <= n_post
+        mod1.(1:n, n_post)
+    else
+        rand(1:n_post, n)
+    end
+    R_use = per_sample ? R_mat : repeat(R_mat, n)
+    R_use = _fallback_to_posterior(R_use, posterior_R[draws, :])
 
     gt_pmf = _drop_zero_delay(_discretise_at_prior_means(generation_time.dist).pmf)
     delay_pmf = _discretise_at_prior_means(delays.dist).pmf
 
-    # One run for all posterior samples, as strata of the same recurrence.
-    gqs = result.fit.generated_quantities
-    history = permutedims(reduce(hcat, (Float64.(gq.infections) for gq in gqs)))
-    new_infections = _renewal(gt_pmf, repeat(R_vals', length(gqs)), history).y
+    # One run for all posterior samples, as strata of the same recurrence. The
+    # history stops at the end of the data, so a fitted horizon is replaced by
+    # the forecast.
+    history = permutedims(
+        reduce(hcat, (Float64.(gqs[i].infections[1:n_obs]) for i in draws))
+    )
+    new_infections = _renewal(gt_pmf, R_use, history).y
     expected = Convolution(delay_pmf)(new_infections; history)
-    mat = permutedims(expected[:, 1:n_forecast])
+    mat = permutedims(expected[:, 1:length(forecast_dates)])
 
     return _matrix_to_summary(mat, forecast_dates, CrIs)
 end
 
 forecast_infections(result::EpinowResult, args...; kwargs...) =
     forecast_infections(result.estimates, args...; kwargs...)
+
+# The forecast dates and Rt matrix (one row, or one per sample) for `R`, with `NaN` where
+# the posterior Rt is to be used, and whether each row is its own sample.
+function _forecast_R(::Nothing, posterior_R, last_date)
+    size(posterior_R, 2) > 0 || throw(
+        ArgumentError(
+            "The fit has no forecast horizon to re-use Rt from; supply `R`"
+        )
+    )
+    dates = last_date .+ Day.(1:size(posterior_R, 2))
+    return dates, fill(NaN, 1, size(posterior_R, 2)), false
+end
+function _forecast_R(R::AbstractVector, posterior_R, last_date)
+    vals = Float64[ismissing(v) ? NaN : Float64(v) for v in R]
+    _check_forecast_R(vals)
+    dates = last_date .+ Day.(eachindex(vals))
+    return dates, reshape(vals, 1, :), false
+end
+function _forecast_R(R::DataFrame, posterior_R, last_date)
+    col = :R in propertynames(R) ? :R : :value
+    col in propertynames(R) || throw(
+        ArgumentError("`R` needs a `:R` or `:value` column")
+    )
+    :date in propertynames(R) || throw(ArgumentError("`R` needs a `:date` column"))
+    groups = :sample in propertynames(R) ?
+        [g for g in groupby(R, :sample; sort = true)] : [R]
+    rows = map(groups) do g
+        dates, vals = _daily_series(g.date, coalesce.(g[!, col], NaN), col)
+        _check_forecast_R(vals)
+        dates[1] == last_date + Day(1) || throw(
+            ArgumentError(
+                "`R` must start the day after the data ends " *
+                    "($(last_date + Day(1))), not on $(dates[1])"
+            )
+        )
+        (dates, vals)
+    end
+    all(r -> r[1] == rows[1][1], rows) || throw(
+        ArgumentError("Every sample of `R` must cover the same dates")
+    )
+    return rows[1][1], permutedims(reduce(hcat, last.(rows))), length(groups) > 1
+end
+_check_forecast_R(vals) = all(v -> isnan(v) || v >= 0, vals) || throw(
+    ArgumentError("`R` must be non-negative")
+)
+
+# Fill `NaN` entries of `R` from the posterior Rt, which must reach them.
+function _fallback_to_posterior(R, posterior_R)
+    gap = isnan.(R)
+    any(gap) || return R
+    covered = size(posterior_R, 2)
+    any(gap[:, (covered + 1):end]) && throw(
+        ArgumentError(
+            "`R` has `NaN` beyond the fitted forecast horizon, " *
+                "where there is no posterior Rt"
+        )
+    )
+    filled = copy(R)
+    head = 1:min(size(R, 2), covered)
+    filled[:, head] = ifelse.(gap[:, head], posterior_R[:, head], R[:, head])
+    return filled
+end
 
 function _extract_delays(data::DataFrame; max_delay::Int)
     delays = if :delay in propertynames(data)
