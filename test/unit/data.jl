@@ -119,3 +119,88 @@ end
     out_c = filter_leading_zeros(df_custom; obs_column = :counts)
     @test nrow(out_c) == 2
 end
+
+@testitem "fill_missing by" setup = [TestSetup] begin
+    # Each group is filled on the shared date grid, and the interval is
+    # detected across groups, as in R.
+    dates = collect(Date(2024, 1, 1):Day(7):Date(2024, 1, 15))
+    grouped = DataFrame(
+        date = repeat(dates; outer = 2),
+        region = repeat(["a", "b"]; inner = 3),
+        confirm = [5, 6, 7, 50, 60, 70],
+    )
+    out = fill_missing(
+        grouped; missing_dates = :accumulate, by = :region
+    )
+    @test nrow(out) == 2 * (15 + 6)
+    @test names(out)[1:2] == ["date", "region"]
+    for g in groupby(out, :region)
+        @test nrow(g) == 21
+        @test g.date[1] == Date(2023, 12, 26)
+        @test count(g.accumulate) == 6 + 2 * 6
+        @test g[g.date .== Date(2024, 1, 8), :confirm][1] in (6, 60)
+    end
+
+    # A group missing a date is padded rather than dropped.
+    ragged = grouped[Not(3), :]
+    out_r = fill_missing(
+        ragged; missing_dates = :zero, by = [:region]
+    )
+    @test nrow(out_r) == 2 * 15
+    @test count(==(0), skipmissing(out_r.confirm)) > 0
+    @test out_r[
+        (out_r.region .== "a") .& (out_r.date .== Date(2024, 1, 15)), :confirm,
+    ][1] == 0
+
+    # Different intervals across groups are not a fixed frequency.
+    mixed = DataFrame(
+        date = [
+            Date(2024, 1, 1), Date(2024, 1, 8), Date(2024, 1, 1),
+            Date(2024, 1, 4),
+        ],
+        region = ["a", "a", "b", "b"],
+        confirm = [1, 2, 3, 4],
+    )
+    out_m = fill_missing(mixed; missing_dates = :accumulate, by = :region)
+    @test out_m.date[1] == Date(2024, 1, 1)
+
+    @test_throws ArgumentError fill_missing(grouped; by = :country)
+end
+
+@testitem "filter_leading_zeros by" setup = [TestSetup] begin
+    # R only checks that the `by` columns exist and trims globally.
+    dates = collect(Date(2024, 1, 1):Day(1):Date(2024, 1, 3))
+    df = DataFrame(
+        date = repeat(dates; outer = 2),
+        region = repeat(["a", "b"]; inner = 3),
+        confirm = [0, 0, 1, 0, 2, 3],
+    )
+    out = filter_leading_zeros(df; by = :region)
+    @test out.date == repeat([Date(2024, 1, 2), Date(2024, 1, 3)]; inner = 2)
+    @test_throws ArgumentError filter_leading_zeros(df; by = :country)
+end
+
+@testitem "forecast_opts accumulate" setup = [TestSetup] begin
+    @test forecast_opts().accumulate === nothing
+    @test forecast_opts(horizon = 28, accumulate = 7).accumulate == 7
+    @test_throws ArgumentError forecast_opts(accumulate = 0)
+
+    pattern = EpiNow2._forecast_accumulate
+    daily = fill(false, 10)
+    # No accumulation in the data or the options.
+    @test pattern(daily, 5, nothing) == vcat(daily, fill(false, 5))
+    # Explicit period on daily data.
+    @test pattern(daily, 8, 3) ==
+        vcat(daily, [true, true, false, true, true, false, true, true])
+    # The period is detected from the accumulation in the data.
+    weekly = repeat(vcat(fill(true, 6), false), 2)
+    @test pattern(weekly, 7, nothing) ==
+        vcat(weekly, vcat(fill(true, 6), false))
+    # The trailing accumulated days of the data count towards the period.
+    partial = vcat(weekly, [true, true])
+    @test pattern(partial, 7, nothing)[(end - 6):end] ==
+        [true, true, true, true, true, false, true]
+    # An explicit period overrides detection, and 1 switches it off.
+    @test pattern(weekly, 3, 1) == vcat(weekly, fill(false, 3))
+    @test pattern(weekly, 0, 7) == weekly
+end
