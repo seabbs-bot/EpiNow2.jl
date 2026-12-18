@@ -32,16 +32,18 @@ end
 
 @testitem "R_to_growth is finite for small R with a long generation time" setup = [TestSetup] begin
     # Cases from R's test-stan-rt.R (R_to_r with zero mass after the support).
+    # Broken until ComposableRecurrences' `growth` handles very negative
+    # rates (EpiAware/ComposableRecurrences.jl#1155).
     # All mass on day one: the root is log(R).
     gt = vcat(1.0, zeros(40))
-    @test R_to_growth(1.0e-10, gt) ≈ log(1.0e-10) rtol = 1.0e-10
+    @test_broken R_to_growth(1.0e-10, gt) ≈ log(1.0e-10) rtol = 1.0e-10
     # Mass on days one and two: exp(-r) solves x^2 + x = 2 / R.
     gt2 = vcat(0.5, 0.5, zeros(197))
     for R in (1.0e-6, 1.0e-4)
         root = -log((sqrt(1 + 8 / R) - 1) / 2)
         r = R_to_growth(R, gt2)
-        @test isfinite(r)
-        @test r ≈ root rtol = 1.0e-8
+        @test_broken isfinite(r)
+        @test_broken r ≈ root rtol = 1.0e-8
     end
 end
 

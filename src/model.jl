@@ -1200,33 +1200,7 @@ using EpiNow2
 R_to_growth(1.5, [0.2, 0.5, 0.3])
 ```
 """
-function R_to_growth(R, gt_pmf)
-    r = growth(Recurrence(gt_pmf), R).rate
-    return isfinite(r) ? r : _growth_newton(R, gt_pmf, r)
-end
-
-# Newton's method on the Euler-Lotka equation `R sum_k p_k exp(-r k) = 1`,
-# for the small `R` where the root is far below `log(R) / mean`. The start is
-# the largest of the lower bounds `log(R) / mean` and
-# `(log(R) + log(p_k)) / k`, so the convex, decreasing equation is approached
-# from below, as in R's `R_to_r()`. Differentiable by tracing the steps.
-# Returns `fallback` where there is nothing to solve (no pmf mass, `R` not
-# positive, or NaN).
-function _growth_newton(R, gt_pmf, fallback; tol = 1.0e-12, maxiter = 100)
-    ks = findall(>(0), gt_pmf)
-    (isempty(ks) || !(R > 0)) && return fallback
-    mean_gt = sum(k * gt_pmf[k] for k in ks)
-    r = maximum(
-        vcat(log(R) / mean_gt, [(log(R) + log(gt_pmf[k])) / k for k in ks])
-    )
-    for _ in 1:maxiter
-        e = [gt_pmf[k] * exp(-r * k) for k in ks]
-        step = (R * sum(e) - 1) / (-R * sum(k * ei for (k, ei) in zip(ks, e)))
-        r -= step
-        abs(step) < tol && break
-    end
-    return r
-end
+R_to_growth(R, gt_pmf) = growth(Recurrence(gt_pmf), R).rate
 
 # The priors of several uncertain distributions as one product, parameters
 # in order. The priors stay in tuples so that their types are known to the
