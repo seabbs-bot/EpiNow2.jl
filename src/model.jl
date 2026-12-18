@@ -546,8 +546,12 @@ end
 Log likelihood of `cases` and the returned quantities (`infections`,
 `reports`, `R`, `R_unadjusted`, `log_R`) of the infections model at its
 sampled parameters `params`, with the fixed parts of the model in `setup`.
+The map from parameters to likelihood is one call, so that under
+ForwardDiff it is differentiated in one reverse pass (`_via_reverse`).
 """
-_observe(θ::NamedTuple, s, cases) = _observe(nothing, θ, s, cases)
+_observe(θ::NamedTuple, s, cases) = _observe(_dual_type(θ), θ, s, cases)
+_observe(::Type{D}, θ, s, cases) where {D <: ForwardDiff.Dual} =
+    _via_reverse(D, _observe, θ, s, cases)
 function _observe(::Nothing, θ, s, cases)
     (; infections, seed, R, R_adjusted, log_R) = _latent(s.latent, θ, s)
     # Reports: the infections, seeding period included, convolved with the
@@ -634,6 +638,150 @@ end
 
 _loglik(::NegBinObs, cases, reports, φ) = _negbin2_loglik(cases, reports, φ)
 _loglik(::PoissonObs, cases, reports, φ) = _poisson_loglik(cases, reports)
+
+# ── ForwardDiff through one reverse pass ─────────────────────────────────
+
+# ForwardDiff carries one partial per model parameter through every step of
+# `_observe`, so its cost grows with the length of the series times the
+# number of parameters. For a scalar result one reverse pass on plain
+# numbers is cheaper: Mooncake takes it, through the ComposableRecurrences
+# rules, and the partials of the result follow by the chain rule from its
+# gradient and the partials of the inputs. A candidate for
+# EpiAwareADTools, as nothing in it is specific to this model.
+
+# The dual number type of the first dual input in `θ`, or `nothing`.
+_dual_of(::Type{D}) where {D <: ForwardDiff.Dual} = D
+_dual_of(::Type{<:AbstractArray{D}}) where {D <: ForwardDiff.Dual} = D
+_dual_of(::Type) = nothing
+@generated function _dual_type(θ::NamedTuple)
+    for F in fieldtypes(θ)
+        D = _dual_of(F)
+        isnothing(D) || return :($D)
+    end
+    return :(nothing)
+end
+
+_value(x::ForwardDiff.Dual) = ForwardDiff.value(x)
+_value(x::AbstractVector{<:ForwardDiff.Dual}) = ForwardDiff.value.(x)
+_value(x) = x
+
+# The partials of a scalar `y` of the inputs `x`, given the gradient `ȳ`
+# of `y` with respect to the values of `x`: the sum of `ȳ` times the
+# partials of `x` over the dual inputs.
+_chain(p, x::ForwardDiff.Dual, ȳ) = p + ȳ * ForwardDiff.partials(x)
+function _chain(p, x::AbstractVector{<:ForwardDiff.Dual}, ȳ)
+    for i in eachindex(x, ȳ)
+        p += ȳ[i] * ForwardDiff.partials(x[i])
+    end
+    return p
+end
+_chain(p, x, ȳ) = p
+_chain(p, ::Tuple{}, ::Tuple{}) = p
+_chain(p, xs::Tuple, ȳs::Tuple) =
+    _chain(_chain(p, first(xs), first(ȳs)), Base.tail(xs), Base.tail(ȳs))
+
+"""
+    _via_reverse(D, f, θ, args...)
+
+`f(nothing, θ, args...)`, which returns a scalar and other quantities, at
+inputs `θ` holding ForwardDiff dual numbers of type `D`: the scalar as a dual
+number from one Mooncake reverse pass on the values of `θ`, and the other
+quantities as plain numbers.
+"""
+function _via_reverse(::Type{D}, f, θ::NamedTuple, args...) where {D}
+    y, extras, ȳ = _value_and_gradient(_Unaliased(f), map(_value, θ), args)
+    partials = _chain(zero(ForwardDiff.partials(zero(D))), values(θ), values(ȳ))
+    return D(y, partials), extras
+end
+
+_copied(x::NamedTuple) = map(_copied, x)
+_copied(x::AbstractArray) = copy(x)
+_copied(x) = x
+
+# `f` with its other quantities copied: Mooncake refuses a result in which
+# two arrays are the same.
+struct _Unaliased{F}
+    f::F
+end
+function (u::_Unaliased)(args...)
+    y, extras = u.f(args...)
+    return y, _copied(extras)
+end
+
+# The value of `f(nothing, θ, args...)` and the gradient of its scalar,
+# from Mooncake's prepared pullback for `f` and the types of its inputs,
+# kept per task with the last result, which the further chunks of a
+# ForwardDiff gradient reuse.
+function _value_and_gradient(f, θ, args)
+    store = get!(() -> IdDict{Any, Any}(), task_local_storage(), :_epinow2_reverse)
+    key = (f, typeof(θ), args)
+    entry = get(store, key, nothing)
+    if entry === nothing
+        # The other quantities of the result, whose zero is their cotangent.
+        extras = last(f(nothing, θ, args...))
+        cache = Mooncake.prepare_pullback_cache(f, nothing, θ, args...)
+        entry = Ref{Any}((; cache, extras, θ = nothing, result = nothing))
+        store[key] = entry
+    end
+    e = entry[]
+    if !isequal(e.θ, θ)
+        ȳ = (1.0, Mooncake.zero_tangent(e.extras))
+        (y, extras), pb = Mooncake.value_and_pullback!!(
+            e.cache, ȳ, f, nothing, θ, args...
+        )
+        # The cache owns the arrays it returns, so they are copied.
+        result = (y, _copied(extras), _copied(pb[3]))
+        entry[] = (; e.cache, e.extras, θ = _copied(θ), result)
+    end
+    return entry[].result
+end
+
+"""
+    NegativeBinomial2(μ, φ)
+
+Negative binomial parameterised by mean `μ` and precision `φ`.
+Var = μ + μ²/φ. Equivalent to Stan's neg_binomial_2.
+Only for use with non-AD-tracked arguments (e.g. for sampling).
+"""
+function NegativeBinomial2(μ, φ)
+    p = φ / (μ + φ)
+    r = φ
+    return NegativeBinomial(r, p)
+end
+
+# Mean of each observation, floored at 1e-6, for the first `length(obs.y)`
+# reports.
+_floored_means(obs::ObsData, reports) = max.(reports[1:length(obs.y)], 1.0e-6)
+
+"""
+    _negbin2_loglik(obs, reports, φ)
+
+Log likelihood of the counts `obs` under NegativeBinomial2(μ, φ), with the
+means `reports` floored at 1e-6. AD-compatible: avoids constructing a
+distribution with tracked parameters. Uses
+log p(y|μ,φ) = logΓ(y+φ) - logΓ(φ) - logΓ(y+1)
+    + φ log(φ/(μ+φ)) + y log(μ/(μ+φ)).
+"""
+function _negbin2_loglik(obs::ObsData, reports::AbstractVector, φ)
+    μ = _floored_means(obs, reports)
+    y = obs.yf
+    # log1p keeps the derivatives finite at very large means, where
+    # reverse-mode AD of `log(φ / (μ + φ))` underflows to zero.
+    return sum(@. loggamma(y + φ) - φ * log1p(μ / φ) - y * log1p(φ / μ)) -
+        length(y) * loggamma(φ) - obs.log_factorials
+end
+
+"""
+    _poisson_loglik(obs, reports)
+
+Log likelihood of the counts `obs` under Poisson(μ), with the means
+`reports` floored at 1e-6. Unlike `logpdf(Poisson(μ), y)`, a NaN mean gives a
+NaN log density, which the sampler rejects, rather than an error.
+"""
+function _poisson_loglik(obs::ObsData, reports::AbstractVector)
+    μ = _floored_means(obs, reports)
+    return sum(@. obs.yf * log(μ) - μ) - obs.log_factorials
+end
 
 # ── Observation scaling ──────────────────────────────────────────────────
 
