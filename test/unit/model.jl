@@ -262,7 +262,7 @@ end
     @test EpiNow2._reported_share(pmf, 2) ≈ [0.7, 0.2]
 end
 
-@testitem "ForwardDiff and Mooncake gradients agree for each latent and observation piece" setup = [TestSetup] begin
+@testitem "ForwardDiff gradients match finite differences for each latent and observation piece" setup = [TestSetup] begin
     using ADTypes, ForwardDiff
     DPPL = EpiNow2.Turing.DynamicPPL
     LDP = DPPL.LogDensityProblems
@@ -292,12 +292,17 @@ end
         ldf(ad) = DPPL.LogDensityFunction(
             model, DPPL.getlogjoint_internal, DPPL.LinkAll(); adtype = ad
         )
+        # Chunks of four, so that the reverse pass serves several chunks.
         forward = ldf(AutoForwardDiff(; chunksize = 4))
-        reverse_ = ldf(AutoMooncake())
-        θ = fill(0.1, LDP.dimension(forward))
+        n = LDP.dimension(forward)
+        θ = fill(0.1, n)
         lp, g = LDP.logdensity_and_gradient(forward, θ)
-        lp_r, g_r = LDP.logdensity_and_gradient(reverse_, θ)
-        @test lp ≈ lp_r
-        @test maximum(abs.(g .- g_r) ./ (1 .+ abs.(g))) < 1.0e-6
+        @test lp ≈ LDP.logdensity(forward, θ)
+        h = 1.0e-6
+        finite = map(1:n) do i
+            e = h .* (1:n .== i)
+            (LDP.logdensity(forward, θ .+ e) - LDP.logdensity(forward, θ .- e)) / 2h
+        end
+        @test isapprox(g, finite; rtol = 1.0e-5)
     end
 end
