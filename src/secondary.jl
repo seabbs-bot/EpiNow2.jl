@@ -101,20 +101,22 @@ function estimate_secondary(
     start_day = Dates.dayofweek(sec_data.date[1])
     frac_prior = obs.scale isa Distribution ? obs.scale : Beta(5.0, 5.0)
 
+    # Values that depend only on the data and options.
+    primary = Float64.(sec_data.primary)
+    conv_primary = isempty(delay.uncertain) ?
+        Convolution(delay.fixed_pmf)(primary) : nothing
+    week_idx = obs.week_effect ? mod1.(start_day .+ (0:(n_total - 1)), 7) : nothing
+
     model = secondary_model(
-        sec_data.primary,
+        primary,
+        conv_primary,
         ObsData(sec_data.secondary[(burn_in + 1):end]),
         delay,
         burn_in,
         obs.family,
-        secondary.cumulative,
-        secondary.historic,
-        secondary.primary_hist_additive,
-        secondary.current,
-        secondary.primary_current_additive,
-        obs.week_effect,
+        secondary,
+        week_idx,
         obs.week_length,
-        start_day,
         frac_prior
     )
 
@@ -186,12 +188,7 @@ function simulate_secondary(
 
     delay_pmf = discretise(_require_fixed(delays.dist, "`delays`")).pmf
     scaled = frac .* Float64.(prim)
-    conv = Convolution(delay_pmf)(scaled)
-    expected = calculate_secondary(
-        scaled, conv,
-        secondary.cumulative, secondary.historic, secondary.primary_hist_additive,
-        secondary.current, secondary.primary_current_additive
-    )
+    expected = _expected_secondary(secondary, scaled, Convolution(delay_pmf)(scaled))
 
     sim = [max(0, rand(Poisson(max(e, 1.0e-6)))) for e in expected]
 
@@ -268,36 +265,14 @@ function forecast_secondary(
     end
 
     forecast_dates = sort(unique(forecast_samples.date))
-    sample_ids = sort(unique(forecast_samples.sample))
+    # Dates by samples, each sample's forecast in date order.
+    by_sample = groupby(sort(forecast_samples, [:sample, :date]), :sample)
+    n_out = min(n_samples, length(by_sample))
+    primary = reduce(hcat, (g.value for g in by_sample[1:n_out]))
 
-    # Build a date→index lookup for efficient access
-    date_idx = Dict(d => i for (i, d) in enumerate(forecast_dates))
-    n_dates = length(forecast_dates)
-    n_out = min(n_samples, length(sample_ids))
-    mat = Matrix{Float64}(undef, n_dates, n_out)
-
-    for (si, s) in enumerate(sample_ids)
-        si > n_out && break
-        s_data = filter(r -> r.sample == s, forecast_samples)
-        # Build primary vector in date order
-        primary_vec = zeros(Float64, n_dates)
-        for r in eachrow(s_data)
-            idx = get(date_idx, r.date, nothing)
-            !isnothing(idx) && (primary_vec[idx] = r.value)
-        end
-
-        frac_i = frac_samples[mod1(si, n_samples)]
-        scaled = frac_i .* primary_vec
-        conv = Convolution(delay_pmf)(scaled)
-        expected = calculate_secondary(
-            scaled, conv,
-            secondary.cumulative, secondary.historic, secondary.primary_hist_additive,
-            secondary.current, secondary.primary_current_additive
-        )
-
-        for t in 1:n_dates
-            mat[t, si] = expected[t]
-        end
+    mat = stack(zip(eachcol(primary), frac_samples)) do (p, frac)
+        scaled = frac .* p
+        _expected_secondary(secondary, scaled, Convolution(delay_pmf)(scaled))
     end
 
     return _matrix_to_summary(mat, forecast_dates, CrIs)

@@ -410,19 +410,10 @@ function simulate_infections(
 
     seeding_time = max(gt_len - 1, 1)
     r = R_to_growth(R_vals[1], gt_pmf)
-    initial = [
-        initial_infections * exp(r * (s - seeding_time))
-            for s in 1:seeding_time
-    ]
+    initial = exponential_history(initial_infections, r, seeding_time)
 
-    new_infections = if pop > 0
-        _depleted_renewal(gt_pmf, R_vals, initial, pop, 1.0).y
-    else
-        Recurrence(gt_pmf)(R_vals; history = initial)
-    end
-    infections = vcat(initial, new_infections)
-
-    expected_reports = Convolution(delay_pmf)(infections)[(seeding_time + 1):end]
+    new_infections = _renewal(gt_pmf, R_vals, initial; pop).y
+    expected_reports = Convolution(delay_pmf)(new_infections; history = initial)
 
     reports = if obs.family == negbin
         [
@@ -494,20 +485,12 @@ function forecast_infections(
     gt_pmf = _drop_zero_delay(_discretise_at_prior_means(generation_time.dist).pmf)
     delay_pmf = _discretise_at_prior_means(delays.dist).pmf
 
+    # One run for all posterior samples, as strata of the same recurrence.
     gqs = result.fit.generated_quantities
-    n_samples = length(gqs)
-    params = get_parameters(result)
-
-    mat = Matrix{Float64}(undef, n_forecast, n_samples)
-
-    for (si, gq) in enumerate(gqs)
-        inf_history = Float64.(gq.infections)
-
-        new_infections = Recurrence(gt_pmf)(R_vals; history = inf_history)
-        expected = Convolution(delay_pmf)(new_infections; history = inf_history)
-
-        mat[:, si] = expected[1:n_forecast]
-    end
+    history = permutedims(reduce(hcat, (Float64.(gq.infections) for gq in gqs)))
+    new_infections = _renewal(gt_pmf, repeat(R_vals', length(gqs)), history).y
+    expected = Convolution(delay_pmf)(new_infections; history)
+    mat = permutedims(expected[:, 1:n_forecast])
 
     return _matrix_to_summary(mat, forecast_dates, CrIs)
 end
