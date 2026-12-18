@@ -57,8 +57,10 @@ export AutoEnzyme, AutoForwardDiff, AutoReverseDiff, AutoMooncake
 
 # ── Distribution system ────────────────────────────────────────────────
 export NonParametricDist, UncertainDistribution, DelayDistribution,
-    CompositeDelay
+    BoundedDelay, CompositeDelay
 export discretise, convolve_pmfs
+export get_pmf, get_distribution, bound_dist, fix_parameters, collapse,
+    is_constrained
 
 # ── Enums ──────────────────────────────────────────────────────────────
 export GPKernel, matern, se, ou, periodic
@@ -66,6 +68,7 @@ export ObsFamily, negbin, poisson
 export ForecastMode, latest, project, estimate
 export GPTarget, gp_Rt, gp_R0
 export PopPeriod, pop_forecast, pop_all
+export GrowthMethod, growth_infections, growth_infectiousness
 export BackcalcPrior, bc_infections, bc_none, bc_growth_rate
 export InferenceSampler, nuts
 export SecondaryType, incidence, prevalence
