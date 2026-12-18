@@ -35,6 +35,8 @@ using CensoredDistributions: CensoredDistributions, double_interval_censored,
 using DataFrames: DataFrames, DataFrame, Not, combine, groupby, innerjoin,
     insertcols!, nrow, select
 using Dates: Dates, Date, Day
+using Base: CoreLogging
+using Base.CoreLogging: AbstractLogger
 using Distributions: Distributions, Beta, Dirac, Dirichlet, Distribution,
     Exponential, Gamma, LogNormal, NegativeBinomial, Normal, Poisson,
     Truncated, Uniform, Weibull, cdf, fit, logpdf, params, scale, shape,
@@ -88,7 +90,7 @@ export get_samples, get_predictions, get_parameters, get_imputed_reports
 export R_to_growth, growth_to_R, map_prob_change, prob_decrease,
     simulate_infections, forecast_infections, opts_list,
     estimate_dist, bootstrapped_dist_fit,
-    get_regional_results,
+    get_regional_results, regional_summary, regional_runtimes, report_summary,
     convert_to_logmean, convert_to_logsd,
     add_breakpoints, filter_leading_zeros, fill_missing,
     calc_CrI, calc_CrIs, calc_summary_stats, calc_summary_measures

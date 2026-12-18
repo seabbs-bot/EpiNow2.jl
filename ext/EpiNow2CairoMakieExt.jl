@@ -248,6 +248,14 @@ function EpiNow2.report_plots(
     return plots
 end
 
+# Used by `epinow(output = [:plots, ...])` to save the plots with the results.
+function EpiNow2._save_plots(plots::Dict{Symbol, <:Figure}, folder::String)
+    for (name, fig) in plots
+        save(joinpath(folder, "$name.png"), fig)
+    end
+    return
+end
+
 EpiNow2.report_plots(result::EpinowResult; kwargs...) =
     EpiNow2.report_plots(result.estimates; kwargs...)
 
