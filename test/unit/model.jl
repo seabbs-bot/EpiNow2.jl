@@ -1,11 +1,4 @@
 @testitem "Model helpers" setup = [TestSetup] begin
-    # convolve
-    signal = [1.0, 2.0, 3.0, 4.0, 5.0]
-    kernel = [0.5, 0.3, 0.2]
-    result = EpiNow2.convolve(signal, kernel)
-    @test length(result) == 5
-    @test result[1] ≈ 1.0 * 0.5
-
     # HSGP basis
     basis = EpiNow2.hsgp_basis(5, 1.5, 30)
     @test size(basis) == (30, 5)
@@ -35,6 +28,23 @@ end
     # Round-trip: R → r → R
     R_back = growth_to_R(r, gt_pmf)
     @test R_back ≈ 1.5 atol = 0.05
+end
+
+@testitem "R_to_growth is finite for small R with a long generation time" setup = [TestSetup] begin
+    # Cases from R's test-stan-rt.R (R_to_r with zero mass after the support).
+    # Broken until ComposableRecurrences' `growth` handles very negative
+    # rates (EpiAware/ComposableRecurrences.jl#1155).
+    # All mass on day one: the root is log(R).
+    gt = vcat(1.0, zeros(40))
+    @test_broken R_to_growth(1.0e-10, gt) ≈ log(1.0e-10) rtol = 1.0e-10
+    # Mass on days one and two: exp(-r) solves x^2 + x = 2 / R.
+    gt2 = vcat(0.5, 0.5, zeros(197))
+    for R in (1.0e-6, 1.0e-4)
+        root = -log((sqrt(1 + 8 / R) - 1) / 2)
+        r = R_to_growth(R, gt2)
+        @test_broken isfinite(r)
+        @test_broken r ≈ root rtol = 1.0e-8
+    end
 end
 
 @testitem "GP basis settings follow the lengthscale prior" setup = [TestSetup] begin
@@ -79,54 +89,12 @@ end
     for (ud, pars) in ((gamma, [1.4, 0.38]), (lognormal, [1.6, 0.5]))
         y = [0.3, pars..., 2.0]
         direct(y) = EpiNow2.discretise_ad(ud.constructor(y[2:3]...), Int(ud.max)) .* y[1] .+ y[4]
-        chained(y) = EpiNow2._uncertain_pmf([ud], [y[2:3]], [1.0]) .* y[1] .+ y[4]
+        delays = EpiNow2.UncertainDelays(ud)
+        chained(y) = EpiNow2._delay_pmf(delays, y[2:3]) .* y[1] .+ y[4]
         @test chained(y) ≈ direct(y)
         @test ForwardDiff.jacobian(chained, y) ≈ ForwardDiff.jacobian(direct, y)
         @test ForwardDiff.jacobian(chained, y)[:, 2:3] != zeros(Int(ud.max), 2)
     end
-end
-
-@testitem "the fused likelihood has the gradient of its composition" setup = [TestSetup] begin
-    using ForwardDiff, Random
-    Random.seed!(2)
-    seeding, n, n_R, n_gt, n_delay, n_gp, n_bp = 14, 60, 74, 14, 29, 8, 5
-    gp_design, bp_design = randn(n_R, n_gp), randn(n_R, n_bp)
-    cases = rand(0:200, n)
-    cases[5] = 0
-    # Every input depends on the parameters, so all have partials.
-    function inputs(x)
-        offset = 0
-        take(k) = (offset += k; x[(offset - k + 1):offset])
-        log_R = EpiNow2.LogLinearRt(
-            take(1)[1], (gp_design, take(n_gp)), (bp_design, take(n_bp) ./ 5), n_R
-        )
-        initial = exp.(take(seeding))
-        gt = abs.(take(n_gt))
-        delay = abs.(take(n_delay))
-        multiplier = exp.(take(n) ./ 3)
-        φ = exp(take(1)[1])
-        return log_R, initial, gt ./ sum(gt), delay ./ sum(delay), multiplier, φ
-    end
-    composed(x) = invoke(
-        EpiNow2._renewal_negbin_loglik, NTuple{8, Any}, inputs(x)..., cases, n
-    )
-    fused(x) = EpiNow2._renewal_negbin_loglik(inputs(x)..., cases, n)
-    x = 0.3 .* randn(1 + n_gp + n_bp + seeding + n_gt + n_delay + n + 1)
-    @test fused(x) ≈ composed(x)
-    @test ForwardDiff.gradient(fused, x) ≈ ForwardDiff.gradient(composed, x)
-
-    # Inputs without partials (a fixed delay or no truncation) and no
-    # breakpoints.
-    log_R, initial, gt, delay, multiplier, φ = inputs(x)
-    scaled(f) = y -> f(
-        EpiNow2.LogLinearRt(y[1], log_R.gp, nothing, n_R),
-        initial, gt, delay, multiplier, φ, cases, n
-    )
-    @test ForwardDiff.gradient(scaled(EpiNow2._renewal_negbin_loglik), [1.1]) ≈
-        ForwardDiff.gradient(
-        scaled((a...) -> invoke(EpiNow2._renewal_negbin_loglik, NTuple{8, Any}, a...)),
-        [1.1]
-    )
 end
 
 @testitem "model gradients match finite differences with every observation step" setup = [TestSetup] begin
@@ -188,9 +156,10 @@ end
 
 @testitem "the Poisson likelihood returns NaN rather than failing on a NaN mean" setup = [TestSetup] begin
     for y in (0, 1, 7, 250), μ in (1.0e-6, 0.3, 12.0, 900.0)
-        @test EpiNow2._poisson_logpmf(y, μ) ≈ logpdf(Poisson(μ), y)
+        @test EpiNow2._poisson_loglik(EpiNow2.ObsData([y]), [μ]) ≈
+            logpdf(Poisson(μ), y)
     end
-    @test isnan(EpiNow2._poisson_logpmf(3, NaN))
+    @test isnan(EpiNow2._poisson_loglik(EpiNow2.ObsData([3]), [NaN]))
 end
 
 @testitem "uncertain delay PMFs are built once for all chunks of a gradient" setup = [TestSetup] begin
@@ -201,8 +170,8 @@ end
         [Normal(1.6, 0.1), truncated(Normal(0.5, 0.05); lower = 0.01)],
         10.0
     )
-    fixed = [1.0]
-    f(y) = EpiNow2._uncertain_pmf([ud], [y[2:3]], fixed) .* y[1] .+ y[4]
+    delays = EpiNow2.UncertainDelays(ud)
+    f(y) = EpiNow2._delay_pmf(delays, y[2:3]) .* y[1] .+ y[4]
     reference(y) = EpiNow2.discretise_ad(LogNormal(y[2], y[3]), 10) .* y[1] .+ y[4]
     y = [0.3, 1.6, 0.5, 2.0]
     cfg = ForwardDiff.JacobianConfig(f, y, ForwardDiff.Chunk{1}())
@@ -255,7 +224,7 @@ end
     using EpiNow2: ReverseDiff
     using ForwardDiff
     for μ in (1.0e3, 1.0e100, 1.0e170), (y, φ) in ((0, 5.0), (7, 0.3), (50, 20.0))
-        f(x) = EpiNow2._negbin2_logpmf(y, x[1], x[2])
+        f(x) = EpiNow2._negbin2_loglik(EpiNow2.ObsData([y]), [x[1]], x[2])
         g_reverse = ReverseDiff.gradient(f, [μ, φ])
         g_forward = ForwardDiff.gradient(f, [μ, φ])
         # d/dμ = y/μ - (y + φ)/(μ + φ)
@@ -271,7 +240,7 @@ end
     cases = [0, 3, 250, 4000]
     φ = 4.0
     for log_mean in (-10.0, 3.0, 60.0, 200.0, 400.0, 650.0)
-        f(x) = EpiNow2._negbin2_loglik(cases, exp.(x), φ, 4)
+        f(x) = EpiNow2._negbin2_loglik(EpiNow2.ObsData(cases), exp.(x), φ)
         x = fill(log_mean, 4)
         μ = exp(log_mean)
         # d/dlog(μ) of the log PMF is y - (y + φ) μ / (μ + φ).
@@ -280,4 +249,81 @@ end
         @test EpiNow2.ReverseDiff.gradient(f, x) ≈ exact
         @test f(x) ≈ sum(logpdf(EpiNow2.NegativeBinomial2(μ, φ), y) for y in cases) rtol = 1.0e-8
     end
+end
+
+@testitem "depleted renewal is undepleted for the free days" setup = [TestSetup] begin
+    gt_pmf = [0.5, 0.5]
+    R = fill(2.0, 6)
+    seed = [10.0]
+    free = EpiNow2.Recurrence(gt_pmf)(R; history = seed)
+    run = EpiNow2._renewal(gt_pmf, R, seed; pop = 100.0, free_days = 3)
+    @test run.y[1:3] ≈ free[1:3]
+    @test all(run.y[4:end] .< free[4:end])
+    all_depleted = EpiNow2._renewal(gt_pmf, R, seed; pop = 100.0)
+    @test all_depleted.y[1] < free[1]
+end
+
+@testitem "the susceptible floor bounds draws from a spent pool" setup = [TestSetup] begin
+    gt_pmf = [0.5, 0.5]
+    run = EpiNow2._renewal(gt_pmf, fill(3.0, 5), [10.0]; pop = 5.0)
+    @test all(isfinite, run.y)
+    # The draw is S (1 - exp(-v / S)) with S at the floor of 1.
+    @test all(run.y .< 1.0)
+end
+
+@testitem "reported share is the reversed cumulative PMF" setup = [TestSetup] begin
+    pmf = [0.2, 0.5, 0.3]
+    @test EpiNow2._reported_share(pmf, 5) ≈ [1, 1, 1, 0.7, 0.2]
+    # A PMF that does not sum to one plateaus at its sum.
+    @test EpiNow2._reported_share([0.2, 0.3], 4) ≈ [0.5, 0.5, 0.5, 0.2]
+    @test EpiNow2._reported_share(pmf, 2) ≈ [0.7, 0.2]
+end
+
+@testitem "HSGP spectral densities and bases match R's Stan functions" setup = [TestSetup] begin
+    # Reference values evaluated in R from the formulas in
+    # inst/stan/functions/gaussian_process.stan (alpha = 0.1, rho = 0.3,
+    # L = 1.8, M = 5).
+    args = (5, 1.8, 0.1, 0.3)
+    @test EpiNow2.hsgp_coefficients(args..., se, Inf) ≈
+        [0.08524405013, 0.08097286763, 0.07432448811, 0.06592365781, 0.05650249542] rtol = 1.0e-8
+    @test EpiNow2.hsgp_coefficients(args..., matern, 0.5) ≈
+        [0.07493426514, 0.06862215908, 0.06091731075, 0.05349528212, 0.04702327512] rtol = 1.0e-8
+    @test EpiNow2.hsgp_coefficients(args..., ou, 0.5) ==
+        EpiNow2.hsgp_coefficients(args..., matern, 0.5)
+    @test EpiNow2.hsgp_coefficients(args..., matern, 1.5) ≈
+        [0.0813766726, 0.07626622299, 0.06904003982, 0.06095447509, 0.05297738796] rtol = 1.0e-8
+    @test EpiNow2.hsgp_coefficients(args..., matern, 2.5) ≈
+        [0.08287972823, 0.07808058879, 0.0710449521, 0.06282587087, 0.05436903542] rtol = 1.0e-8
+    # Periodic, with the cosine and sine coefficients sharing a density
+    per = EpiNow2.hsgp_coefficients(5, 1.8, 0.1, 0.8, periodic, 1.5)
+    @test per[1:5] ≈
+        [0.06619433769, 0.03950115776, 0.01967780968, 0.008569205344, 0.003353809622] rtol = 1.0e-8
+    @test per[6:10] == per[1:5]
+    # Short lengthscales have a large Bessel argument that overflows
+    # `besseli`
+    short = EpiNow2.hsgp_coefficients(5, 1.8, 0.1, 0.03, periodic, 1.5)
+    @test short[1:5] ≈
+        [0.01546882541, 0.01545838278, 0.01544099407, 0.01541668275, 0.01538548161] rtol = 1.0e-8
+
+    # Bases, n = 7, M = 3, L = 1.5
+    phi = EpiNow2.hsgp_basis(3, 1.5, 7)
+    @test phi[1, :] ≈ [0.4082482905, 0.7071067812, 0.8164965809] rtol = 1.0e-8
+    @test phi[4, :] ≈ [0.8164965809, 0.0, -0.8164965809] atol = 1.0e-8
+    @test phi[7, :] ≈ [0.4082482905, -0.7071067812, 0.8164965809] rtol = 1.0e-8
+    pp = EpiNow2.hsgp_periodic_basis(3, 1.0, 7)
+    @test pp[1, :] ≈
+        [0.5403023059, -0.4161468365, -0.9899924966, -0.8414709848, -0.9092974268, -0.1411200081] rtol = 1.0e-8
+end
+
+@testitem "gp_opts mirrors R's kernel and Matern order handling" setup = [TestSetup] begin
+    @test gp_opts(kernel = se).matern_order == Inf
+    @test gp_opts(kernel = ou).matern_order == 0.5
+    @test gp_opts(kernel = ou, matern_order = 2.5).matern_order == 0.5
+    @test gp_opts().matern_order == 1.5
+    @test_logs (:warn, r"Uncommon Matern") gp_opts(matern_order = 3.5)
+    @test_logs gp_opts(matern_order = 2.5)
+    # OU chooses its basis as the Matern 1/2 kernel does
+    @test EpiNow2.gp_basis_settings(gp_opts(kernel = ou), 59) ==
+        EpiNow2.gp_basis_settings(gp_opts(matern_order = 0.5), 59)
+    @test_throws ArgumentError EpiNow2.gp_basis_settings(gp_opts(), 1)
 end

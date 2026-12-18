@@ -53,12 +53,13 @@ end
 """
     EpinowResult
 
-Result of `epinow()`.
+Result of `epinow()`. Its `timing` is the run time in seconds, or `nothing`
+when `:timing` was left out of `epinow`'s `output`.
 """
 struct EpinowResult
     estimates::EstimateInfectionsResult
     forecasts::Union{DataFrame, Nothing}
-    timing::Float64
+    timing::Union{Float64, Nothing}
 end
 
 # ── Show methods ──────────────────────────────────────────────────────────
@@ -330,6 +331,141 @@ function Base.summary(result::EpinowResult; kwargs...)
     return summary(result.estimates; kwargs...)
 end
 
+# ── Report summary ────────────────────────────────────────────────────────
+
+"""
+    report_summary(summarised_estimates, rt_samples; return_numeric = false,
+                   target_folder = nothing)
+    report_summary(result; date = nothing, return_numeric = false,
+                   target_folder = nothing)
+
+Summarise the latest estimates for reporting, as EpiNow2's
+`report_summary()` does: new infections per day, the expected change in
+reports, the effective reproduction number, the growth rate and the doubling
+or halving time. Each is given as the median with the widest credible
+interval, to two significant figures.
+
+# Arguments
+- `summarised_estimates`: summaries of one date, in the long format of
+  `summary(result; type = :parameters)` filtered to that date.
+- `rt_samples`: posterior samples of Rt on that date, with a `:value`
+  column, from [`get_samples`](@ref).
+- `result`: a fit from [`estimate_infections`](@ref) or [`epinow`](@ref).
+
+# Keyword Arguments
+- `date`: the date to summarise; `nothing` (default) uses the last date of
+  the data.
+- `return_numeric`: add the numbers behind the text as columns, so that
+  they can be ranked and saved. They are `mean`, `median`, `sd` and the
+  credible interval bounds of each measure, and `prob_control` on the row
+  for the expected change. R keeps them in a list column, which does not
+  survive a CSV file. Default `false`.
+- `target_folder`: directory in which to save the summary as
+  `summary.csv`; `nothing` (default) saves nothing.
+
+# Returns
+A `DataFrame` with `:measure` and `:estimate` columns, and the numeric
+columns when `return_numeric` is `true`.
+
+# Examples
+
+```julia
+using EpiNow2
+fit = estimate_infections(
+    example_confirmed()[1:30, :];
+    generation_time = gt_opts(example_generation_time()),
+    delays = delay_opts(example_reporting_delay()),
+    inference = inference_opts(samples = 50, warmup = 50, chains = 1, progress = false),
+    verbose = false
+)
+report_summary(fit)
+```
+"""
+function report_summary(
+        summarised_estimates::DataFrame, rt_samples::DataFrame;
+        return_numeric::Bool = false,
+        target_folder::Union{String, Nothing} = nothing
+    )
+    cols = [
+        c for c in propertynames(summarised_estimates)
+            if c ∈ (:mean, :median, :sd) ||
+            startswith(string(c), "lower_") || startswith(string(c), "upper_")
+    ]
+    max_cri = maximum(
+        parse(Int, string(c)[7:end]) for c in cols
+            if startswith(string(c), "lower_")
+    )
+
+    row_of(variable) = begin
+        rows = summarised_estimates[summarised_estimates.variable .== variable, :]
+        isempty(rows) && throw(
+            ArgumentError("`summarised_estimates` has no `:$variable` row")
+        )
+        return rows[1, :]
+    end
+    sig(x) = x isa Real ? round(x; sigdigits = 2) : x
+    numeric(row, f = sig) = NamedTuple{Tuple(cols)}(Tuple(f(row[c]) for c in cols))
+
+    r_latest = numeric(row_of(:rt))
+    infections = numeric(row_of(:infections), x -> float(trunc(Int, x)))
+    growth = numeric(row_of(:growth_rate))
+    doubling = numeric(row_of(:growth_rate), x -> round(log(2) / x; sigdigits = 2))
+    prob_control = round(mean(rt_samples.value .<= 1.0); sigdigits = 2)
+
+    conf(v; reverse = false) = begin
+        lo, hi = v[Symbol("lower_$max_cri")], v[Symbol("upper_$max_cri")]
+        reverse && ((lo, hi) = (hi, lo))
+        return "$(v.median) ($lo -- $hi)"
+    end
+
+    out = DataFrame(
+        measure = [
+            "New infections per day", "Expected change in reports",
+            "Effective reproduction no.", "Rate of growth",
+            "Doubling/halving time (days)",
+        ],
+        estimate = [
+            conf(infections), map_prob_change(prob_control), conf(r_latest),
+            conf(growth), conf(doubling; reverse = true),
+        ]
+    )
+
+    if return_numeric
+        blank = NamedTuple{Tuple(cols)}(ntuple(_ -> missing, length(cols)))
+        rows = [infections, blank, r_latest, growth, doubling]
+        for c in cols
+            out[!, c] = Union{Missing, Float64}[r[c] for r in rows]
+        end
+        out.prob_control = Union{Missing, Float64}[
+            missing, prob_control, missing, missing, missing,
+        ]
+    end
+
+    if !isnothing(target_folder)
+        mkpath(target_folder)
+        CSV.write(joinpath(target_folder, "summary.csv"), out)
+    end
+    return out
+end
+
+function report_summary(
+        result::EstimateInfectionsResult;
+        date::Union{Date, Nothing} = nothing, kwargs...
+    )
+    target = something(date, result.observations.date[end])
+    summarised = summary(
+        result; type = :snapshot, target_date = target,
+        CrIs = result.args.CrIs
+    )
+    rt_samples = get_samples(result; variable = :R)
+    return report_summary(
+        summarised, filter(r -> r.date == target, rt_samples); kwargs...
+    )
+end
+
+report_summary(result::EpinowResult; kwargs...) =
+    report_summary(result.estimates; kwargs...)
+
 # ── Internal: build result from generated quantities ─────────────────────
 
 function build_result(
@@ -349,12 +485,12 @@ function build_result(
     rt_df = _summarise_gq(fit, :R, dates, CrIs)
     rt_unadjusted = _summarise_gq(fit, :R_unadjusted, dates, CrIs)
 
-    growth = _compute_growth_rate(fit, dates, CrIs)
+    growth_rate = _compute_growth_rate(fit, dates, CrIs, args)
 
     return EstimateInfectionsResult(
         fit, args, data,
         infections, reports, reports_expected, rt_df, rt_unadjusted,
-        growth, elapsed,
+        growth_rate, elapsed,
     )
 end
 
@@ -384,20 +520,13 @@ Returns `(nothing, dates)` when the field is absent (model variant).
 """
 function _gq_matrix(fit::EpiNow2Fit, field::Symbol, dates::Vector{Date})
     gqs = fit.generated_quantities
-    n_samples = length(gqs)
 
     haskey(first(gqs), field) || return (nothing, dates)
 
     n_times = length(first(gqs)[field])
     n_dates = min(n_times, length(dates))
 
-    mat = Matrix{Float64}(undef, n_dates, n_samples)
-    for (i, gq) in enumerate(gqs)
-        vals = gq[field]
-        for t in 1:n_dates
-            mat[t, i] = Float64(vals[t])
-        end
-    end
+    mat = stack(gq -> Float64.(gq[field][1:n_dates]), gqs)
     return (mat, dates[1:n_dates])
 end
 
@@ -439,15 +568,10 @@ function _draw_obs_predictive(
         phi_samples::Union{Nothing, AbstractVector}
     )
     rng = Random.MersenneTwister(0)
-    n_dates, n_samples = size(expected)
-    out = Matrix{Float64}(undef, n_dates, n_samples)
-    for i in 1:n_samples
+    return stack(axes(expected, 2)) do i
         overdisp = isnothing(phi_samples) ? nothing : phi_samples[i]
-        for t in 1:n_dates
-            out[t, i] = _draw_obs(rng, expected[t, i], family, overdisp)
-        end
+        [_draw_obs(rng, μ, family, overdisp) for μ in view(expected, :, i)]
     end
-    return out
 end
 
 """
@@ -491,27 +615,28 @@ function _matrix_to_summary(
 end
 
 function _compute_growth_rate(
-        fit::EpiNow2Fit, dates::Vector{Date}, CrIs::Vector{Float64}
+        fit::EpiNow2Fit, dates::Vector{Date}, CrIs::Vector{Float64},
+        args::EstimateInfectionsArgs
     )
     gqs = fit.generated_quantities
-    n_samples = length(gqs)
 
     !haskey(first(gqs), :infections) && return DataFrame()
 
     n_times = length(first(gqs)[:infections])
     n_dates = min(n_times, length(dates))
-    n_growth = n_dates - 1
 
-    mat = Matrix{Float64}(undef, n_growth, n_samples)
-    for (i, gq) in enumerate(gqs)
-        inf = gq[:infections]
-        for t in 1:n_growth
-            mat[t, i] = log(max(Float64(inf[t + 1]), 1.0e-10)) -
-                log(max(Float64(inf[t]), 1.0e-10))
-        end
-    end
-
-    return _matrix_to_summary(mat, dates[2:n_dates], CrIs)
+    method = args.rt.growth_method
+    gt_pmf = method == growth_infections ? Float64[] :
+        _drop_zero_delay(
+            _discretise_at_prior_means(args.generation_time.dist).pmf
+        )
+    mat = stack(
+        gq -> _growth_draw(Float64.(gq[:infections][1:n_dates]), gt_pmf, method),
+        gqs
+    )
+    # Undefined (NaN) growth rates are left out rather than summarised as 0.
+    defined = findall(!isnan, view(mat, :, 1))
+    return _matrix_to_summary(mat[defined, :], dates[2:n_dates][defined], CrIs)
 end
 
 function _samples_to_quantiles(samples::DataFrame, CrIs::Vector{Float64})

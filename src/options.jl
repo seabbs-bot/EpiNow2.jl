@@ -5,20 +5,22 @@
 
 # ── Enums for type-safe option values ────────────────────────────────────
 
-@enum GPKernel matern se periodic
+@enum GPKernel matern se ou periodic
 @enum ObsFamily negbin poisson
 @enum ForecastMode latest project estimate
 @enum GPTarget gp_Rt gp_R0
 @enum PopPeriod pop_forecast pop_all
+@enum GrowthMethod growth_infections growth_infectiousness
 @enum BackcalcPrior bc_infections bc_none bc_growth_rate
-@enum InferenceSampler nuts
+@enum InferenceSampler nuts vb laplace pathfinder
 
 """
     GPKernel
 
 Kernel of the approximate Gaussian process, passed as `kernel` to
 [`gp_opts`](@ref). Values: [`matern`](@ref) (Matérn kernel, the default),
-[`se`](@ref) (squared exponential) and [`periodic`](@ref).
+[`se`](@ref) (squared exponential), [`ou`](@ref) (Ornstein-Uhlenbeck) and
+[`periodic`](@ref).
 """
 GPKernel
 
@@ -51,6 +53,22 @@ gp_opts(kernel = se)
 ```
 """
 se
+
+"""
+    ou
+
+Ornstein-Uhlenbeck kernel for the Gaussian process (a [`GPKernel`](@ref)
+value), the Matérn kernel of order 1/2. [`gp_opts`](@ref) sets
+`matern_order = 0.5` for it.
+
+# Examples
+
+```julia
+using EpiNow2
+gp_opts(kernel = ou)
+```
+"""
+ou
 
 """
     periodic
@@ -243,6 +261,50 @@ rt_opts(pop = 1.0e6, pop_period = pop_all)
 pop_all
 
 """
+    GrowthMethod
+
+How growth rates are computed from the infections, passed as `growth_method`
+to [`rt_opts`](@ref). Values: [`growth_infections`](@ref) (the default) and
+[`growth_infectiousness`](@ref). R takes the strings `"infections"` and
+`"infectiousness"`, and `rt_opts` accepts those, or the symbols, as well.
+"""
+GrowthMethod
+
+"""
+    growth_infections
+
+Growth rate as the log derivative of new infections (a
+[`GrowthMethod`](@ref) value), the default.
+
+# Examples
+
+```julia
+using EpiNow2
+rt_opts(growth_method = growth_infections)
+```
+"""
+growth_infections
+
+"""
+    growth_infectiousness
+
+Growth rate as the log derivative of the infectiousness, the convolution of
+past infections with the generation time, shifted back by the mean
+generation time (a [`GrowthMethod`](@ref) value). This follows Parag et al.
+(2022) and matches Rt better in time and is more stable. The most recent
+growth rates, as many as the rounded mean generation time, are undefined and
+left out of the summary.
+
+# Examples
+
+```julia
+using EpiNow2
+rt_opts(growth_method = growth_infectiousness)
+```
+"""
+growth_infectiousness
+
+"""
     BackcalcPrior
 
 Prior used when deconvolving without an Rt model, passed as `prior` to
@@ -302,15 +364,19 @@ bc_growth_rate
     InferenceSampler
 
 Sampler used for inference, passed as `sampler` to
-[`inference_opts`](@ref). The only value is [`nuts`](@ref).
+[`inference_opts`](@ref). Values: [`nuts`](@ref) (the default),
+[`vb`](@ref), [`laplace`](@ref) and `pathfinder`, as R's `stan_opts(method)`
+of `"sampling"`, `"vb"`, `"laplace"` and `"pathfinder"`.
+Symbols (`:nuts`, `:vb`, `:laplace`, `:pathfinder`) are also accepted.
+`pathfinder` is not exported to avoid clashing with Pathfinder.jl, and
+needs `using Pathfinder`.
 """
 InferenceSampler
 
 """
     nuts
 
-The No-U-Turn sampler (an [`InferenceSampler`](@ref) value), the default and
-only sampler.
+The No-U-Turn sampler (an [`InferenceSampler`](@ref) value), the default.
 
 # Examples
 
@@ -320,6 +386,23 @@ inference_opts(sampler = nuts)
 ```
 """
 nuts
+
+"""
+    vb
+
+Mean-field automatic differentiation variational inference (an
+[`InferenceSampler`](@ref) value), as `stan_opts(method = "vb")` in R.
+"""
+vb
+
+"""
+    laplace
+
+Laplace approximation (an [`InferenceSampler`](@ref) value): a normal
+distribution at the posterior mode in the unconstrained space, with the
+covariance from the inverse Hessian, as `stan_opts(method = "laplace")` in R.
+"""
+laplace
 
 # ── Generation time ──────────────────────────────────────────────────────
 
@@ -334,7 +417,8 @@ Base.@kwdef struct GTOpts
 end
 
 """
-    gt_opts(dist = Dirac(1.0); weight_prior = true)
+    gt_opts(dist = Dirac(1.0); weight_prior = true, default_cdf_max = 0.999,
+            default_cdf_cutoff = nothing)
 
 Generation time distribution options.
 
@@ -350,6 +434,13 @@ Generation time distribution options.
   weighted by the number of observations, approximately placing an
   independent prior at each time step. If `false`, they are treated as a
   single parameter.
+- `default_cdf_max`: CDF level (default 0.999) that a distribution without
+  a maximum is trimmed to, as in R, where this is the global option
+  `EpiNow2.cdf_max`. Distributions that already have a finite maximum are
+  left alone, with a warning if this was set. Uncertain distributions are
+  not changed.
+- `default_cdf_cutoff`: deprecated. A value `x` is equivalent to
+  `default_cdf_max = 1 - x`.
 
 # Returns
 A `GTOpts` object.
@@ -361,8 +452,18 @@ using EpiNow2
 gt_opts(example_generation_time())
 ```
 """
-gt_opts(dist::Union{DelayDistribution, CompositeDelay} = Dirac(1.0); kwargs...) =
-    GTOpts(; dist, kwargs...)
+function gt_opts(
+        dist::Union{DelayDistribution, CompositeDelay} = Dirac(1.0);
+        weight_prior::Bool = true, default_cdf_max = nothing,
+        default_cdf_cutoff = nothing
+    )
+    cdf_max, cdf_max_set = _resolve_cdf_max(
+        default_cdf_max, default_cdf_cutoff, :gt_opts
+    )
+    return GTOpts(;
+        dist = _apply_default_cdf_max(dist, cdf_max, cdf_max_set), weight_prior
+    )
+end
 
 # ── Reporting delays ─────────────────────────────────────────────────────
 
@@ -377,7 +478,8 @@ Base.@kwdef struct DelayOpts
 end
 
 """
-    delay_opts(dist = Dirac(0.0); weight_prior = true)
+    delay_opts(dist = Dirac(0.0); weight_prior = true, default_cdf_max = 0.999,
+               default_cdf_cutoff = nothing)
 
 Delay distribution options, for the delays between infection and report.
 
@@ -391,6 +493,13 @@ Delay distribution options, for the delays between infection and report.
 - `weight_prior`: if `true` (default), priors on the parameters of `dist` are
   weighted by the number of observations; if `false` they are treated as a
   single parameter.
+- `default_cdf_max`: CDF level (default 0.999) that a distribution without
+  a maximum is trimmed to, as in R, where this is the global option
+  `EpiNow2.cdf_max`. Distributions that already have a finite maximum are
+  left alone, with a warning if this was set. Uncertain distributions are
+  not changed.
+- `default_cdf_cutoff`: deprecated. A value `x` is equivalent to
+  `default_cdf_max = 1 - x`.
 
 # Returns
 A `DelayOpts` object.
@@ -402,8 +511,18 @@ using EpiNow2
 delay_opts(example_incubation_period() + example_reporting_delay())
 ```
 """
-delay_opts(dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0); kwargs...) =
-    DelayOpts(; dist, kwargs...)
+function delay_opts(
+        dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0);
+        weight_prior::Bool = true, default_cdf_max = nothing,
+        default_cdf_cutoff = nothing
+    )
+    cdf_max, cdf_max_set = _resolve_cdf_max(
+        default_cdf_max, default_cdf_cutoff, :delay_opts
+    )
+    return DelayOpts(;
+        dist = _apply_default_cdf_max(dist, cdf_max, cdf_max_set), weight_prior
+    )
+end
 
 # ── Truncation ───────────────────────────────────────────────────────────
 
@@ -418,7 +537,8 @@ Base.@kwdef struct TruncOpts
 end
 
 """
-    trunc_opts(dist = Dirac(0.0); weight_prior = false)
+    trunc_opts(dist = Dirac(0.0); weight_prior = false, default_cdf_max = 0.999,
+               default_cdf_cutoff = nothing)
 
 Right-truncation distribution options.
 
@@ -431,6 +551,13 @@ Right-truncation distribution options.
 - `weight_prior`: if `true`, priors on the truncation parameters are weighted
   by the number of observations; if `false` (default) they are treated as a
   single parameter.
+- `default_cdf_max`: CDF level (default 0.999) that a distribution without
+  a maximum is trimmed to, as in R, where this is the global option
+  `EpiNow2.cdf_max`. Distributions that already have a finite maximum are
+  left alone, with a warning if this was set. Uncertain distributions are
+  not changed.
+- `default_cdf_cutoff`: deprecated. A value `x` is equivalent to
+  `default_cdf_max = 1 - x`.
 
 # Returns
 A `TruncOpts` object.
@@ -442,14 +569,24 @@ using EpiNow2
 trunc_opts(discretise(example_reporting_delay(); max = 10))
 ```
 """
-trunc_opts(dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0); kwargs...) =
-    TruncOpts(; dist, kwargs...)
+function trunc_opts(
+        dist::Union{DelayDistribution, CompositeDelay} = Dirac(0.0);
+        weight_prior::Bool = false, default_cdf_max = nothing,
+        default_cdf_cutoff = nothing
+    )
+    cdf_max, cdf_max_set = _resolve_cdf_max(
+        default_cdf_max, default_cdf_cutoff, :trunc_opts
+    )
+    return TruncOpts(;
+        dist = _apply_default_cdf_max(dist, cdf_max, cdf_max_set), weight_prior
+    )
+end
 
 # ── Reproduction number ─────────────────────────────────────────────────
 
 """
-    RtOpts(; prior, use_rt, rw, future, fixed_from, gp_on, pop, pop_period,
-           pop_floor)
+    RtOpts(; prior, use_rt, rw, use_breakpoints, future, fixed_from, gp_on,
+           pop, pop_period, pop_floor, growth_method)
 
 Options for the time-varying reproduction number. Construct with
 [`rt_opts`](@ref).
@@ -458,18 +595,21 @@ Base.@kwdef struct RtOpts{P <: Union{Float64, Distribution}}
     prior::Distribution = LogNormal(_moments_to_lognormal(1.0, 1.0)...)
     use_rt::Bool = true
     rw::Int = 0
+    use_breakpoints::Bool = true
     future::ForecastMode = latest
     fixed_from::Union{Int, Nothing} = nothing
     gp_on::GPTarget = gp_Rt
     pop::P = 0.0
     pop_period::PopPeriod = pop_forecast
     pop_floor::Float64 = 1.0
+    growth_method::GrowthMethod = growth_infections
 end
 
 """
-    rt_opts(; prior, use_rt = true, rw = 0, future = latest, fixed_from = nothing,
-            gp_on = gp_Rt, pop = 0.0, pop_period = pop_forecast,
-            pop_floor = 1.0)
+    rt_opts(; prior, use_rt = true, rw = 0, use_breakpoints = true,
+            future = latest, fixed_from = nothing, gp_on = gp_Rt, pop = 0.0,
+            pop_period = pop_forecast, pop_floor = 1.0,
+            growth_method = growth_infections)
 
 Time-varying reproduction number options.
 
@@ -483,6 +623,10 @@ Time-varying reproduction number options.
   walk, 7 a weekly random walk. The random walk is combined with the Gaussian
   process unless `gp = nothing` is passed to the estimation function, as in
   R.
+- `use_breakpoints`: should the `breakpoints` column of the data be used
+  (default `true`)? Breakpoints add a random walk step to Rt on the days
+  marked 1. A non-zero `rw` sets its own breakpoints, so it forces this to
+  `true`, as in R.
 - `future`: how Rt is treated beyond the data, a [`ForecastMode`](@ref):
   `latest` (default), `project` or `estimate`.
 - `fixed_from`: when `future = estimate`, the number of days before the end
@@ -498,6 +642,11 @@ Time-varying reproduction number options.
   [`PopPeriod`](@ref): `pop_forecast` (default) or `pop_all`.
 - `pop_floor`: minimum susceptible population used when adjusting for
   depletion, to keep it numerically stable (default 1.0).
+- `growth_method`: how growth rates are computed, a
+  [`GrowthMethod`](@ref): [`growth_infections`](@ref) (default, the log
+  derivative of new infections) or [`growth_infectiousness`](@ref) (the log
+  derivative of the infectiousness, shifted by the mean generation time).
+  R's strings `"infections"` and `"infectiousness"` are accepted too.
 
 # Returns
 An `RtOpts` object.
@@ -509,7 +658,57 @@ using EpiNow2
 rt_opts(rw = 7)
 ```
 """
-rt_opts(; kwargs...) = RtOpts(; kwargs...)
+function rt_opts(;
+        rw::Integer = 0, use_breakpoints::Bool = true,
+        growth_method = growth_infections, kwargs...
+    )
+    return RtOpts(;
+        rw, use_breakpoints = use_breakpoints || rw > 0,
+        growth_method = _growth_method(growth_method), kwargs...
+    )
+end
+
+_growth_method(m::GrowthMethod) = m
+function _growth_method(m::Union{Symbol, AbstractString})
+    s = Symbol(m)
+    s == :infections && return growth_infections
+    s == :infectiousness && return growth_infectiousness
+    throw(
+        ArgumentError(
+            "`growth_method` must be \"infections\" or \"infectiousness\", " *
+                "got \"$s\""
+        )
+    )
+end
+
+"""
+Growth rates of one posterior draw of the infections, by `method`: the log
+difference of the infections, or of the infectiousness (the infections
+convolved with the generation time `gt_pmf`, from lag 1) shifted back by the
+rounded mean generation time, as in R's `calculate_growth()`. Entry `t` is the
+growth from day `t` to `t + 1`, so the last `mean_gen` entries of the second
+method are `NaN`. The seeding infections are not in `infections`, so the
+infectiousness of the first days omits them.
+"""
+function _growth_draw(
+        infections::AbstractVector, gt_pmf::AbstractVector, method::GrowthMethod
+    )
+    log_inf = log.(max.(infections, 1.0e-10))
+    method == growth_infections && return diff(log_inf)
+    n = length(infections)
+    mean_gen = round(Int, sum(i * p for (i, p) in enumerate(gt_pmf)))
+    infectiousness = [
+        sum(
+            gt_pmf[k] * infections[s - k + 1]
+                for k in 1:min(length(gt_pmf), s)
+        ) for s in 1:n
+    ]
+    growth = diff(log.(1.0e-5 .+ infectiousness))
+    shifted = fill(NaN, n - 1)
+    keep = n - 1 - mean_gen
+    keep > 0 && (shifted[1:keep] = growth[(1 + mean_gen):(n - 1)])
+    return shifted
+end
 
 # ── Gaussian process ─────────────────────────────────────────────────────
 
@@ -549,8 +748,11 @@ to the estimation functions to switch the Gaussian process off.
   21 and standard deviation 7, truncated at 60.
 - `alpha`: prior on the magnitude, roughly the expected standard deviation
   of the process. Defaults to a half-normal with standard deviation 0.01.
-- `kernel`: a [`GPKernel`](@ref): `matern` (default), `se` or `periodic`.
-- `matern_order`: order of the Matérn kernel: 0.5, 1.5 (default) or 2.5.
+- `kernel`: a [`GPKernel`](@ref): `matern` (default), `se`, `ou` or
+  `periodic`.
+- `matern_order`: order of the Matérn kernel: 0.5, 1.5 (default) or 2.5. Only
+  used when `kernel` is `matern`. It is set to `Inf` for `se` and 0.5 for
+  `ou`. Other orders give a warning and are not supported by the model.
 - `w0`: fundamental frequency of the periodic kernel (default 1.0).
 
 # Returns
@@ -563,7 +765,14 @@ using EpiNow2
 gp_opts(basis_prop = 0.1, kernel = se)
 ```
 """
-gp_opts(; kwargs...) = GPOpts(; kwargs...)
+function gp_opts(; kernel::GPKernel = matern, matern_order = 1.5, kwargs...)
+    order = kernel == se ? Inf : kernel == ou ? 0.5 : Float64(matern_order)
+    if kernel == matern && !(isinf(order) || order in (0.5, 1.5, 2.5))
+        @warn "Uncommon Matern kernel order supplied. " *
+            "Use one of 0.5, 1.5 or 2.5."
+    end
+    return GPOpts(; kernel, matern_order = order, kwargs...)
+end
 
 # ── Observation model ────────────────────────────────────────────────────
 
@@ -661,21 +870,33 @@ backcalc_opts(; kwargs...) = BackcalcOpts(; kwargs...)
 # ── Forecasting ──────────────────────────────────────────────────────────
 
 """
-    ForecastOpts(; horizon)
+    ForecastOpts(; horizon, accumulate)
 
 Forecast options. Construct with [`forecast_opts`](@ref).
 """
 Base.@kwdef struct ForecastOpts
     horizon::Int = 7
+    accumulate::Union{Int, Nothing} = nothing
+
+    function ForecastOpts(horizon, accumulate)
+        isnothing(accumulate) || accumulate >= 1 ||
+            throw(ArgumentError("`accumulate` must be at least 1"))
+        return new(horizon, accumulate)
+    end
 end
 
 """
-    forecast_opts(; horizon = 7)
+    forecast_opts(; horizon = 7, accumulate = nothing)
 
 Forecast options.
 
 # Keyword Arguments
 - `horizon`: number of days into the future to forecast (default 7).
+- `accumulate`: number of days to accumulate forecast reports over, for
+  example 7 for weekly reporting. `nothing` (default) uses the interval of
+  the accumulation in the data when it is fixed, and forecasts daily
+  otherwise. Set 1 to forecast daily whatever the data do. See
+  [`fill_missing`](@ref).
 
 # Returns
 A `ForecastOpts` object.
@@ -684,7 +905,7 @@ A `ForecastOpts` object.
 
 ```julia
 using EpiNow2
-forecast_opts(horizon = 14)
+forecast_opts(horizon = 28, accumulate = 7)
 ```
 """
 forecast_opts(; kwargs...) = ForecastOpts(; kwargs...)
@@ -693,7 +914,8 @@ forecast_opts(; kwargs...) = ForecastOpts(; kwargs...)
 
 """
     InferenceOpts(; sampler, samples, warmup, chains, seed, target_acceptance,
-                  max_treedepth, progress, adtype)
+                  max_treedepth, progress, adtype, init_method, iter,
+                  num_paths)
 
 Turing.jl inference options. Construct with [`inference_opts`](@ref).
 """
@@ -707,19 +929,27 @@ Base.@kwdef struct InferenceOpts
     max_treedepth::Int = 12
     progress::Bool = true
     adtype::ADTypes.AbstractADType = ADTypes.AutoForwardDiff()
+    init_method::Symbol = :prior
+    iter::Int = 2000
+    num_paths::Int = 4
 end
 
 """
     inference_opts(; sampler = nuts, samples = 2000, warmup = 500, chains = 4,
                    seed = nothing, target_acceptance = 0.9,
                    max_treedepth = 12, progress = true,
-                   adtype = AutoForwardDiff())
+                   adtype = AutoForwardDiff(), init_method = :prior,
+                   iter = 2000, num_paths = 4)
 
 Options for the Turing.jl inference backend, in place of EpiNow2's
 `stan_opts()`.
 
 # Keyword Arguments
-- `sampler`: the sampler, an [`InferenceSampler`](@ref) (only `nuts`).
+- `sampler`: the inference method, an [`InferenceSampler`](@ref) or its
+  symbol (`:nuts`, `:vb`, `:laplace` or `:pathfinder`), as R's
+  `stan_opts(method)`. Whatever the method, `samples` draws are returned
+  in a single chain for `vb`, `laplace` and `pathfinder`, and the results
+  have the same form as for NUTS.
 - `samples`: total number of posterior samples across all chains (default
   2000), as in R; each chain draws `ceil(samples / chains)`.
 - `warmup`: number of warmup (adaptation) iterations per chain (default
@@ -732,12 +962,22 @@ Options for the Turing.jl inference backend, in place of EpiNow2's
 - `progress`: show a progress bar (default `true`).
 - `adtype`: automatic differentiation backend used by NUTS, any
   `ADTypes.AbstractADType`. The default `AutoForwardDiff()` is the fastest
-  for the parameter dimensions typical of EpiNow2 models. Without a
+  for the parameter dimensions typical of EpiNow2 models. `AutoEnzyme(mode =
+  set_runtime_activity(Reverse))` is faster above about
+  50 parameters (about 200 days of data). Without a
   `chunksize`, it differentiates all parameters in one pass, or in equal
   chunks of at most 64 parameters for larger models.
   `AutoReverseDiff(compile = true)` can fail with a `DomainError` when
   sampling moves outside the domain recorded on its tape. `AutoMooncake()`
   is also supported.
+- `init_method`: how NUTS is initialised, `:prior` (default) or
+  `:pathfinder` to start each chain from a Pathfinder draw, as R's
+  `stan_sampling_opts(init_method)`. Needs `using Pathfinder`.
+- `iter`: the maximum number of iterations of the optimiser (`laplace`,
+  `pathfinder`) or the number of steps of the optimiser of `vb`
+  (default 2000).
+- `num_paths`: the number of Pathfinder runs (default 4), used by
+  `sampler = :pathfinder` and `init_method = :pathfinder`.
 
 # Returns
 An `InferenceOpts` object.
@@ -749,7 +989,17 @@ using EpiNow2
 inference_opts(samples = 500, warmup = 250, chains = 2, seed = 1)
 ```
 """
-inference_opts(; kwargs...) = InferenceOpts(; kwargs...)
+function inference_opts(; sampler = nuts, kwargs...)
+    return InferenceOpts(; sampler = _inference_sampler(sampler), kwargs...)
+end
+
+_inference_sampler(s::InferenceSampler) = s
+function _inference_sampler(s::Symbol)
+    for v in instances(InferenceSampler)
+        Symbol(v) == s && return v
+    end
+    throw(ArgumentError("`sampler` must be one of $(Symbol.(instances(InferenceSampler)))"))
+end
 
 # ── Secondary model ──────────────────────────────────────────────────────
 

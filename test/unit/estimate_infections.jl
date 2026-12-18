@@ -278,7 +278,7 @@ end
         backcalc = backcalc_opts(), gp = gp_opts(),
         obs = obs_opts(week_effect = false), forecast = forecast_opts(horizon = 0)
     )
-    gt = assembled.model.args.gt_pmf
+    gt = assembled.model.args.setup.gt_pmf
     # Fix a growing epidemic that reaches a large share of the population,
     # so depletion changes Rt on every draw of the remaining parameters.
     model = EpiNow2.Turing.condition(
@@ -432,17 +432,17 @@ end
     held_from(bps) = findfirst(t -> all(==(bps[t]), bps[t:end]), eachindex(bps))
 
     fixed = assemble(rt_opts(rw = 7, future = EpiNow2.estimate, fixed_from = 4))
-    @test held_from(fixed.model.args.bps) <= n_obs - 4
+    @test held_from(fixed.model.args.setup.bps) <= n_obs - 4
 
     # By default R holds Rt from the seeding time before the end.
     default = assemble(rt_opts(rw = 7, future = EpiNow2.estimate))
     seeding = default.metadata.seeding_time
-    @test held_from(default.model.args.bps) <= n_obs - seeding
-    @test default.model.args.bps[n_obs - seeding - 7] <
-        default.model.args.bps[n_obs - seeding]
+    @test held_from(default.model.args.setup.bps) <= n_obs - seeding
+    @test default.model.args.setup.bps[n_obs - seeding - 7] <
+        default.model.args.setup.bps[n_obs - seeding]
 
     latest_fit = assemble(rt_opts(rw = 7, future = EpiNow2.latest))
-    @test held_from(latest_fit.model.args.bps) > n_obs - 7
+    @test held_from(latest_fit.model.args.setup.bps) > n_obs - 7
 end
 
 @testitem "composite truncation keeps its uncertain part" setup = [TestSetup] begin
@@ -460,8 +460,8 @@ end
         backcalc = EpiNow2.backcalc_opts(), gp = gp_opts(),
         obs = obs_opts(), forecast = forecast_opts(horizon = 0)
     )
-    @test assembled.model.args.trunc_uncertain === uncertain
-    @test assembled.model.args.trunc_fixed_pmf ≈ fixed.pmf
+    @test assembled.model.args.setup.trunc.uncertain == (uncertain,)
+    @test assembled.model.args.setup.trunc.fixed_pmf ≈ fixed.pmf
     @test assembled.model() isa NamedTuple
 end
 
@@ -514,9 +514,9 @@ end
         obs = obs_opts(), forecast = forecast_opts(horizon = 7)
     )
     held = assemble(EpiNow2.estimate)
-    @test held.model.args.pop_start ==
+    @test held.model.args.setup.pop_start ==
         length(data) - held.metadata.seeding_time
-    @test assemble(EpiNow2.latest).model.args.pop_start == length(data)
+    @test assemble(EpiNow2.latest).model.args.setup.pop_start == length(data)
 end
 
 @testitem "returned reports are not truncated" setup = [TestSetup] begin
@@ -626,4 +626,35 @@ end
         @test std(meanlogs) ≈ 0.02 rtol = 0.2
     end
     @test all(d -> d[@varname(trunc_params)][2] >= 0.01, draws)
+end
+
+@testitem "forecast_infections continues from the observed infections" setup = [TestSetup] begin
+    data = _test_data()
+    gt = gt_opts(LogNormal(1.6, 0.5))
+    delays = delay_opts(LogNormal(1.5, 0.5))
+    result = estimate_infections(
+        data;
+        generation_time = gt, delays = delays,
+        obs = obs_opts(week_effect = false),
+        inference = _fast_inference(), verbose = false
+    )
+    R = DataFrame(date = data.date[end] .+ Day.(1:5), R = fill(1.0, 5))
+    fc = forecast_infections(result, R; generation_time = gt, delays = delays)
+    last_reports = result.reports_expected.median[nrow(data)]
+    # The first forecast day is continuous with the fit, not a restart
+    # from zero infections.
+    @test fc.median[1] > 0.5 * last_reports
+end
+
+@testitem "epinow rejects an existing file as target_folder" setup = [TestSetup] begin
+    data = _test_data()
+    file = tempname()
+    write(file, "not a directory")
+    @test_throws ArgumentError epinow(data; target_folder = file, verbose = false)
+    @test_throws ArgumentError regional_epinow(
+        DataFrame(
+            date = data.date, confirm = data.confirm, region = "a"
+        ); target_folder = file
+    )
+    rm(file)
 end

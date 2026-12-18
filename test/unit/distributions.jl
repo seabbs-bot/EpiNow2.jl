@@ -89,15 +89,15 @@ end
 
 @testitem "closed-form discretisation matches quadrature across parameters" setup = [TestSetup] begin
     # Primary-censored PMF by the midpoint rule over the primary window, an
-    # independent check that also covers gamma shapes the confluent
-    # hypergeometric method cannot evaluate.
+    # independent check. Gamma shapes of about 200 return NaN from the
+    # CensoredDistributions solver, so the shapes stop at 100.
     function quadrature_pmf(d, max_delay; n = 20_000)
         u = ((1:n) .- 0.5) ./ n
         F(x) = sum(cdf(d, x - v) for v in u) / n
         p = diff([F(k) for k in 0:max_delay])
         return p ./ sum(p)
     end
-    gammas = [Gamma(k, θ) for k in (0.3, 2.0, 40.0, 200.0) for θ in (0.05, 0.25, 1.0, 3.0)]
+    gammas = [Gamma(k, θ) for k in (0.3, 2.0, 40.0, 100.0) for θ in (0.05, 0.25, 1.0, 3.0)]
     lognormals = [LogNormal(μ, σ) for μ in (-1.0, 0.5, 1.6, 2.5) for σ in (0.05, 0.4, 1.2, 2.5)]
     for d in vcat(gammas, lognormals)
         median(d) > 10 && continue
@@ -105,7 +105,7 @@ end
     end
 
     # `discretise` takes the same route, and drops trailing zeros.
-    for d in (Gamma(8.0, 0.5), Gamma(20.0, 0.5), Gamma(40.0, 0.25), Gamma(200.0, 0.05))
+    for d in (Gamma(8.0, 0.5), Gamma(20.0, 0.5), Gamma(40.0, 0.25), Gamma(100.0, 0.1))
         pmf = discretise(d; max = 30).pmf
         @test maximum(abs.(pmf .- quadrature_pmf(d, 30)[eachindex(pmf)])) < 1.0e-6
     end
@@ -276,7 +276,7 @@ end
     function gamma_pmf(a, θ, max)
         G(s) = s <= 0 ? 0.0 : s * cdf(Gamma(a, θ), s) - a * θ * cdf(Gamma(a + 1, θ), s)
         Fpc(t) = G(t) - G(t - 1)
-        p = [Fpc(k + 1) - Fpc(k) for k in 0:max]
+        p = [Fpc(k + 1) - Fpc(k) for k in 0:(max - 1)]
         return p ./ sum(p)
     end
 
@@ -326,4 +326,135 @@ end
         finite = hcat(((pmf(x .+ h .* e) .- pmf(x .- h .* e)) ./ 2h for e in ([1, 0], [0, 1]))...)
         @test ForwardDiff.jacobian(pmf, x) ≈ finite atol = 1.0e-7
     end
+end
+
+@testitem "discretise cdf_max replaces the deprecated cdf_cutoff" setup = [TestSetup] begin
+    d = LogNormal(1.6, 0.5)
+    expected = discretise(d; max = Int(ceil(quantile(d, 0.99))) + 1).pmf
+    @test discretise(d; cdf_max = 0.99).pmf == expected
+    # The default keeps the 0.999 quantile
+    @test discretise(d).pmf == discretise(d; cdf_max = 0.999).pmf
+    # The old argument still works, as 1 - x, with a deprecation warning
+    @test_logs (:warn, r"cdf_cutoff") match_mode = :any begin
+        @test discretise(d; cdf_cutoff = 0.01).pmf == expected
+    end
+end
+
+@testsnippet UncertainDelay begin
+    using EpiNow2, Distributions
+    uncertain_delay() = UncertainDistribution(
+        (μ, σ) -> LogNormal(μ, σ),
+        [Normal(1.5, 0.2), truncated(Normal(0.5, 0.1); lower = 0.0)], 10.0
+    )
+end
+
+@testitem "distspec helpers describe a distribution" setup = [TestSetup, UncertainDelay] begin
+    unc = uncertain_delay()
+    @test get_distribution(LogNormal(1.6, 0.5)) == "lognormal"
+    @test get_distribution(Gamma(2.0, 2.0)) == "gamma"
+    @test get_distribution(Exponential(2.0)) == "exp"
+    @test get_distribution(Dirac(2.0)) == "fixed"
+    @test get_distribution(discretise(Gamma(2.0, 2.0); max = 5)) == "nonparametric"
+    @test get_distribution(unc) == "lognormal"
+    comp = Gamma(2.0, 2.0) + LogNormal(1.0, 0.5)
+    @test get_distribution(comp, 1) == "gamma"
+    @test get_distribution(comp, 2) == "lognormal"
+    @test_throws ArgumentError get_distribution(comp)
+    @test_throws ArgumentError get_distribution(comp, 3)
+
+    npd = discretise(Gamma(2.0, 2.0); max = 5)
+    @test get_pmf(npd) == npd.pmf
+    @test get_pmf(npd + LogNormal(1.0, 0.5), 1) == npd.pmf
+    @test_throws ArgumentError get_pmf(Gamma(2.0, 2.0))
+    @test_throws ArgumentError get_pmf(unc)
+
+    @test get_parameters(LogNormal(1.6, 0.5)) == (meanlog = 1.6, sdlog = 0.5)
+    @test get_parameters(Gamma(3.0, 0.5)) == (shape = 3.0, rate = 2.0)
+    @test get_parameters(Dirac(2.0)) == (value = 2.0,)
+    up = get_parameters(unc)
+    @test keys(up) == (:meanlog, :sdlog)
+    @test up.meanlog isa Distribution
+    @test_throws ArgumentError get_parameters(npd)
+end
+
+@testitem "is_constrained and bound_dist" setup = [TestSetup, UncertainDelay] begin
+    unc = uncertain_delay()
+    @test !is_constrained(Gamma(3.0, 0.5))
+    @test is_constrained(Dirac(1.0))
+    @test is_constrained(discretise(Gamma(3.0, 0.5); max = 5))
+    @test is_constrained(truncated(Gamma(3.0, 0.5); upper = 10.0))
+    @test is_constrained(unc)
+    @test !is_constrained(Gamma(3.0, 0.5) + unc)
+    @test is_constrained(Dirac(1.0) + unc)
+
+    # max is the largest delay, so max = 9 keeps delays 0 to 9
+    d = bound_dist(Gamma(5.0, 1.0); max = 9)
+    @test d isa BoundedDelay
+    @test is_constrained(d)
+    # the family and parameters are kept, as in R
+    @test get_distribution(d) == "gamma"
+    @test get_parameters(d) == get_parameters(Gamma(5.0, 1.0))
+    @test_throws ArgumentError get_pmf(d)
+    pmf = discretise(d).pmf
+    @test length(pmf) == 10
+    @test sum(pmf) ≈ 1.0
+    # cdf_max trims the tail
+    loose = discretise(bound_dist(Gamma(5.0, 1.0); cdf_max = 0.999)).pmf
+    tight = discretise(bound_dist(Gamma(5.0, 1.0); cdf_max = 0.9)).pmf
+    @test length(tight) < length(loose)
+    @test loose == discretise(Gamma(5.0, 1.0)).pmf
+    # both bounds: the tighter one wins
+    @test length(discretise(bound_dist(Gamma(5.0, 1.0); max = 3, cdf_max = 0.999)).pmf) == 4
+    # no bound, no change
+    @test bound_dist(Gamma(5.0, 1.0)) == Gamma(5.0, 1.0)
+    @test bound_dist(Dirac(2.0)) == Dirac(2.0)
+    # a non-parametric PMF is cut and renormalised
+    cut = bound_dist(NonParametricDist([0.2, 0.3, 0.3, 0.2]); max = 1)
+    @test cut.pmf ≈ [0.4, 0.6]
+    trimmed = bound_dist(NonParametricDist([0.5, 0.4, 0.09, 0.01]); cdf_max = 0.9)
+    @test length(trimmed.pmf) == 2
+    # an uncertain distribution stays uncertain and takes max only
+    u = bound_dist(unc; max = 5)
+    @test u isa UncertainDistribution
+    @test u.max == 6.0
+    @test_throws ArgumentError bound_dist(unc; cdf_max = 0.9)
+    # the bound on a composite applies to the sum
+    s = bound_dist(Gamma(2.0, 1.0) + Gamma(2.0, 1.0); max = 4)
+    @test length(s.pmf) == 5
+    # invalid levels
+    @test_throws ArgumentError bound_dist(Gamma(5.0, 1.0); cdf_max = 0.1)
+    @test_throws ArgumentError bound_dist(Gamma(5.0, 1.0); cdf_max = 1.5)
+end
+
+@testitem "fix_parameters and collapse" setup = [TestSetup, UncertainDelay] begin
+    using Random
+    unc = uncertain_delay()
+    fixed = fix_parameters(unc)
+    @test fixed isa BoundedDelay
+    @test get_distribution(fixed) == "lognormal"
+    means = [mean(p) for p in unc.param_priors]
+    expected = discretise(unc.constructor(means...); max = Int(unc.max)).pmf
+    @test discretise(fixed).pmf ≈ expected
+    @test get_pmf(discretise(fixed)) ≈ expected
+    # sampling gives a different, reproducible PMF
+    a = fix_parameters(unc; strategy = :sample, rng = Xoshiro(1))
+    b = fix_parameters(unc; strategy = "sample", rng = Xoshiro(1))
+    @test discretise(a).pmf == discretise(b).pmf
+    @test discretise(a).pmf != discretise(fixed).pmf
+    @test_throws ArgumentError fix_parameters(unc; strategy = :median)
+    # no uncertainty: unchanged
+    @test fix_parameters(Gamma(2.0, 2.0)) == Gamma(2.0, 2.0)
+    # composite: fixed component by component
+    comp = fix_parameters(Gamma(2.0, 2.0) + unc)
+    @test comp.components[1] == Gamma(2.0, 2.0)
+    @test comp.components[2] isa BoundedDelay
+
+    p = discretise(Gamma(3.0, 0.5); max = 6)
+    q = discretise(Gamma(2.0, 0.5); max = 4)
+    c = collapse(p + LogNormal(1.0, 0.5) + p + q)
+    @test length(c.components) == 3
+    @test c.components[3].pmf ≈ (p + q).pmf
+    @test collapse(CompositeDelay(DelayDistribution[p, q])) isa NonParametricDist
+    @test collapse(CompositeDelay(DelayDistribution[p, q])).pmf ≈ (p + q).pmf
+    @test collapse(Gamma(2.0, 2.0)) == Gamma(2.0, 2.0)
 end

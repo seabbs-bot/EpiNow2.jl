@@ -7,61 +7,43 @@
 # Core mathematical components (AD-safe)
 # ══════════════════════════════════════════════════════════════════════════
 
-# ── Discrete convolution ─────────────────────────────────────────────────
+# ── Susceptible depletion ────────────────────────────────────────────────
 
-"""
-    convolve(signal, kernel)
-
-Discrete convolution of a time series with a delay kernel (PMF).
-Returns a vector of the same length as `signal`. Compatible with ForwardDiff.
-"""
-function convolve(signal::AbstractVector, kernel::AbstractVector)
-    n = length(signal)
-    k = length(kernel)
-    T = promote_type(eltype(signal), eltype(kernel))
-    out = Vector{T}(undef, n)
-    for t in 1:n
-        acc = zero(T)
-        for j in 1:min(t, k)
-            acc = muladd(signal[t - j + 1], kernel[j], acc)
-        end
-        out[t] = acc
-    end
-    return out
+# The infections drawn from the susceptible pool `s` by a step asking for
+# `v` are `S (1 - exp(-v / S))` with `S = max(floor, s)`. The floor avoids
+# `0 / 0` once the pool is spent. The pool is `pop` less the cumulative
+# infections.
+struct SusceptibleDraw{T}
+    floor::T
+end
+function ComposableRecurrences.step(::SusceptibleDraw, θ, v, s)
+    S = max(θ.floor, s)
+    infections = -S * expm1(-v / S)
+    return infections, s - infections
 end
 
-# ── Renewal equation ─────────────────────────────────────────────────────
-
-"""
-    renewal_infections(R, initial_infections, gt_pmf, n_times)
-
-Generate infections via the renewal equation. Pre-allocates
-the output vector and fills sequentially. Compatible with ForwardDiff.
-"""
-function renewal_infections(
-        R::AbstractVector,
-        initial_infections::AbstractVector,
-        gt_pmf::AbstractVector,
-        n_times::Int
+# Renewal infections after `seed`, with `pop` susceptibles (none for 0),
+# undepleted for the first `free_days` days. `seed` is a history, or one per
+# row for strata. Returns the infections of the days after the seed, and
+# their infectiousness when depleting.
+function _renewal(gt_pmf, R, seed; pop = 0.0, pop_floor = 1.0, free_days = 0)
+    pop > 0 || return (; y = Recurrence(gt_pmf)(R; history = seed), pressure = nothing)
+    free = Recurrence(gt_pmf)(R[1:free_days]; history = seed, record = Pressure())
+    seen = vcat(seed, free.y)
+    pool = Depletion(
+        pop, SusceptibleDraw(pop_floor); pools = (; S = max(pop - sum(seen), 0))
     )
-    seeding_time = length(initial_infections)
-    total = seeding_time + n_times
-    gt_len = length(gt_pmf)
-
-    T = promote_type(eltype(R), eltype(initial_infections), eltype(gt_pmf))
-    infections = Vector{T}(undef, total)
-    infections[1:seeding_time] .= initial_infections
-
-    for t in (seeding_time + 1):total
-        infectiousness = zero(T)
-        for s in 1:min(t - 1, gt_len)
-            infectiousness = muladd(infections[t - s], gt_pmf[s], infectiousness)
-        end
-        infections[t] = R[t - seeding_time] * infectiousness
-    end
-
-    return infections
+    depleted = Recurrence(gt_pmf; modifiers = (pool,))(
+        R[(free_days + 1):end]; history = seen, record = Pressure()
+    )
+    return (;
+        y = vcat(free.y, depleted.y), pressure = vcat(free.pressure, depleted.pressure),
+    )
 end
+
+# Positional form for `infections_model`, until it calls `_renewal`.
+_depleted_renewal(gt_pmf, R, seed, pop, pop_floor, free_days = 0) =
+    _renewal(gt_pmf, R, seed; pop, pop_floor, free_days)
 
 # ── HSGP: Hilbert space Gaussian process approximation ───────────────────
 
@@ -97,6 +79,12 @@ are chosen from the lengthscale prior so that lengthscales between its 5% and
 95% quantiles are approximated well, as in R's `gp_basis_settings()`.
 """
 function gp_basis_settings(gp::GPOpts, n::Int)
+    n < 2 && throw(
+        ArgumentError(
+            "The Gaussian process has fewer than two time points to vary " *
+                "over. Check the `future` setting."
+        )
+    )
     S = gp_half_range(n)
     is_periodic = gp.kernel == periodic
     constants = gp_approx_constants(gp.kernel, gp.matern_order)
@@ -216,18 +204,18 @@ end
 
 Diagonal spectral density for periodic kernel.
 Uses modified Bessel function of the first kind.
-Matches Stan: `q[j] = exp(log(alpha) + 0.5*(log(2) - a + log_besselI(j, a)))`.
+Matches Stan: `q[j] = exp(log(alpha) + 0.5*(log(2) - a + log_besselI(j, a)))`,
+evaluated with the scaled Bessel function for stability.
 Returns vector of length 2*n_basis (cos + sin components).
 """
 function diagSPD_Periodic(alpha, rho, n_basis)
     a = 1.0 / rho^2
+    # log(besseli(j, a)) - a = log(besselix(j, a)), which cannot overflow
+    # for the large `a` of short lengthscales (as Stan's
+    # `log_modified_bessel_first_kind`).
     q = [
-        exp(
-            log(alpha) + 0.5 * (
-                log(2.0) - a +
-                    log(besseli(j, a))
-            )
-        ) for j in 1:n_basis
+        exp(log(alpha) + 0.5 * (log(2.0) + log(besselix(j, a))))
+            for j in 1:n_basis
     ]
     return vcat(q, q)
 end
@@ -265,7 +253,7 @@ function hsgp_coefficients(
     )
     return if kernel == se
         diagSPD_EQ(alpha, rho, boundary, n_basis)
-    elseif kernel == matern
+    elseif kernel in (matern, ou)
         if matern_order ≈ 0.5
             diagSPD_Matern12(alpha, rho, boundary, n_basis)
         elseif matern_order ≈ 1.5
@@ -277,10 +265,52 @@ function hsgp_coefficients(
         end
     elseif kernel == periodic
         diagSPD_Periodic(alpha, rho, n_basis)
+    else
+        error("Unsupported GP kernel: $kernel")
     end
 end
 
 # ── Day-of-week effect ───────────────────────────────────────────────────
+
+"""
+    ObsData(y)
+
+Observed counts with what the likelihoods need from them: the counts as
+floats and the sum of their log factorials, which is data and so computed
+once.
+"""
+struct ObsData
+    y::Vector{Int}
+    yf::Vector{Float64}
+    log_factorials::Float64
+end
+ObsData(y::AbstractVector{<:Integer}) = ObsData(
+    collect(Int, y), Float64.(y), sum(k -> loggamma(k + 1.0), y; init = 0.0)
+)
+
+"""
+    UncertainDelays(dist, weight = 1.0; post = identity)
+
+A delay specification split for the model: its uncertain components, their
+joint prior (built once, `nothing` without any), the PMF of the fixed components, the weight of the
+prior (the number of observed time points when `weight_prior` is set, as in
+R, otherwise 1) and the function `post` applied to the PMF. The model samples
+`prior`, then builds the PMF with `_delay_pmf`.
+"""
+struct UncertainDelays{U <: Tuple, P, F <: AbstractVector{Float64}, G}
+    uncertain::U
+    prior::P
+    fixed_pmf::F
+    weight::Float64
+    post::G
+end
+function UncertainDelays(dist, weight = 1.0; post = identity)
+    uncertain = Tuple(_extract_uncertain(dist))
+    return UncertainDelays(
+        uncertain, isempty(uncertain) ? nothing : _joint_prior(uncertain),
+        _fixed_pmf(dist), Float64(weight), post
+    )
+end
 
 """
     apply_day_of_week(expected, effect, start_day, n)
@@ -293,7 +323,7 @@ function apply_day_of_week(
         start_day::Int,
         n::Int
     )
-    return [expected[t] * effect[mod1(start_day + t - 1, 7)] for t in 1:n]
+    return expected .* effect[mod1.(start_day .+ (0:(n - 1)), 7)]
 end
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -313,106 +343,74 @@ Generative process:
 5. Observe with NegBin/Poisson likelihood
 """
 @model function infections_model(
-        cases::AbstractVector{Int},
-        gt_pmf::AbstractVector{Float64},
-        delay_pmf::AbstractVector{Float64},
-        n_times::Int,
-        n_forecast::Int,
-        seeding_time::Int,
-        initial_infections_guess::Float64,
-        # HSGP basis (precomputed)
-        hsgp_basis_matrix::Union{Matrix{Float64}, Nothing},
-        # Model structure flags
-        use_rt::Bool,
-        use_gp::Bool,
-        gp_n_basis::Int,
-        gp_boundary::Float64,
-        gp_kernel::GPKernel,
-        gp_matern_order::Float64,
-        gp_on::GPTarget,
-        n_noise_terms::Int,
-        use_week_effect::Bool,
-        week_length::Int,
-        start_day::Int,
-        obs_family::ObsFamily,
-        use_obs_scale::Bool,
-        # Accumulation
-        accumulate::AbstractVector{Bool},
-        # Population adjustment
+        cases::ObsData,
         pop::Float64,
         pop_prior::Union{Distribution, Nothing},
-        pop_period::PopPeriod,
-        pop_floor::Float64,
-        n_non_horizon::Int,
-        pop_start::Int,
-        # Priors (passed from options)
-        rt_prior::Distribution,
-        gp_alpha_prior::Distribution,
-        gp_ls_prior::Distribution,
-        obs_dispersion_prior::Distribution,
-        obs_scale_prior::Union{Distribution, Nothing},
-        # Uncertain delay distributions (empty = use fixed gt_pmf/delay_pmf)
-        gt_uncertain::Vector{UncertainDistribution},
-        delay_uncertain::Vector{UncertainDistribution},
-        # Truncation adjustment
-        trunc_rev_cmf::Union{AbstractVector{Float64}, Nothing},
-        trunc_uncertain::Union{UncertainDistribution, Nothing},
-        # Likelihood weight (power-likelihood tempering)
-        obs_weight::Float64,
-        # Breakpoints (0 = no breakpoints, otherwise index array)
-        bp_n::Int,
-        bps::AbstractVector{Int},
-        # Back-calculation
-        shifted_cases::Union{AbstractVector{Float64}, Nothing},
-        backcalc_prior::BackcalcPrior,
-        backcalc_rt_half_window::Int,
-        # Fixed components convolved with the sampled uncertain ones
-        gt_fixed_pmf::AbstractVector{Float64},
-        delay_fixed_pmf::AbstractVector{Float64},
-        trunc_fixed_pmf::AbstractVector{Float64},
-        # Prior weights: the number of observed time points when
-        # `weight_prior` is set, as in R, otherwise 1
-        gt_prior_weight::Float64,
-        delay_prior_weight::Float64,
-        trunc_prior_weight::Float64,
-        # Maps from the GP coefficients and breakpoint effects to log Rt
-        rt_design::NamedTuple
+        # Everything else, in one `NamedTuple`: a model with more than 32
+        # arguments is called through a dynamic splat, which Enzyme cannot
+        # differentiate and Mooncake is slow on.
+        setup::NamedTuple
     )
+    (;
+        gt_pmf,
+        delay_pmf,
+        n_times,
+        n_forecast,
+        seeding_time,
+        initial_infections_guess,
+        hsgp_basis_matrix,
+        use_rt,
+        use_gp,
+        gp_n_basis,
+        gp_boundary,
+        gp_kernel,
+        gp_matern_order,
+        gp_on,
+        n_noise_terms,
+        use_week_effect,
+        week_length,
+        start_day,
+        obs_family,
+        use_obs_scale,
+        accumulate,
+        pop_period,
+        pop_floor,
+        pop_start,
+        rt_prior,
+        gp_alpha_prior,
+        gp_ls_prior,
+        obs_dispersion_prior,
+        obs_scale_prior,
+        gt,
+        delay,
+        trunc_pmf,
+        trunc,
+        obs_weight,
+        bp_n,
+        bps,
+        shifted_cases,
+        backcalc_prior,
+        backcalc_rt_half_window,
+        rt_design,
+    ) = setup
     total_times = n_times + n_forecast
 
     # ── Uncertain delay parameters ────────────────────────────────────
     # When delay distributions have uncertain parameters, sample them and
     # recompute the PMF, convolved with any fixed components. Each delay's
-    # prior is weighted by `*_prior_weight`, as R's `weight_prior` does.
-    if !isempty(gt_uncertain)
-        gt_params = Vector{Any}(undef, length(gt_uncertain))
-        for (ci, ud) in enumerate(gt_uncertain)
-            gt_params[ci] ~ _param_prior(ud)
-            if gt_prior_weight != 1
-                Turing.@addlogprob! (gt_prior_weight - 1) *
-                    _prior_logpdf(ud, gt_params[ci])
-            end
-        end
-        gt_pmf = _uncertain_pmf(
-            gt_uncertain, gt_params, gt_fixed_pmf, _drop_zero_delay
-        )
+    # prior is weighted as R's `weight_prior` does.
+    if !isempty(gt.uncertain)
+        gt_params ~ gt.prior
+        Turing.@addlogprob! _prior_weight_logp(gt, gt_params)
+        gt_pmf = _delay_pmf(gt, gt_params)
     end
 
-    if !isempty(delay_uncertain)
-        delay_params = Vector{Any}(undef, length(delay_uncertain))
-        for (ci, ud) in enumerate(delay_uncertain)
-            delay_params[ci] ~ _param_prior(ud)
-            if delay_prior_weight != 1
-                Turing.@addlogprob! (delay_prior_weight - 1) *
-                    _prior_logpdf(ud, delay_params[ci])
-            end
-        end
-        delay_pmf = _uncertain_pmf(
-            delay_uncertain, delay_params, delay_fixed_pmf
-        )
+    if !isempty(delay.uncertain)
+        delay_params ~ delay.prior
+        Turing.@addlogprob! _prior_weight_logp(delay, delay_params)
+        delay_pmf = _delay_pmf(delay, delay_params)
     end
 
-    fuse = false
     if use_rt
         # ── Rt ───────────────────────────────────────────────────────
         # The sampled intercept is the mean of log Rt over the observed
@@ -421,7 +419,9 @@ Generative process:
         # initial Rt, R[1], below.
         R_mean ~ Turing.FlatPos(0.0)
 
-        gp_term = nothing
+        # A plain vector of zeros, not `nothing`, so that the type of each
+        # term is the same whether or not it is used (Enzyme rejects unions).
+        gp_values = zeros(total_times)
         if use_gp
             gp_alpha ~ truncated(gp_alpha_prior; lower = 0.0)
             gp_rho ~ truncated(gp_ls_prior; lower = 0.0)
@@ -433,39 +433,30 @@ Generative process:
                 gp_n_basis, gp_boundary,
                 gp_alpha, rescaled_rho, gp_kernel, gp_matern_order
             )
-            gp_term = (rt_design.gp, spd_weights .* gp_z)
+            gp_values = rt_design.gp * (spd_weights .* gp_z)
         end
 
-        bp_term = nothing
+        bp_values = zeros(total_times)
         if bp_n > 0
             bp_sd ~ truncated(Normal(0.0, 0.1); lower = 0.0)
             bp_effects ~ filldist(Normal(0.0, bp_sd), bp_n)
-            bp_term = (rt_design.bp, bp_effects)
+            bp_values = rt_design.bp * bp_effects
         end
 
         # log Rt is linear in the GP coefficients and breakpoint effects;
         # the design matrices centre the paths so that the mean of log Rt
         # over the observed window is log(R_mean).
-        log_R_linear = LogLinearRt(log(R_mean), gp_term, bp_term, total_times)
-
-        # Under ForwardDiff the likelihood is computed in one step from the
-        # linear predictor of log Rt (`_renewal_negbin_loglik`). The steps
-        # from Rt to the reports then only fill the returned quantities,
-        # which a gradient does not use, so they are skipped.
-        fuse = R_mean isa ForwardDiff.Dual && pop == 0 &&
-            isnothing(pop_prior) && obs_family == negbin && !any(accumulate)
-        log_R = fuse ? nothing : _log_rt(log_R_linear)
-        log_R1 = _log_rt_at(log_R_linear, 1)
+        log_R = fill(log(R_mean), total_times) .+ gp_values .+ bp_values
 
         # Prior on R[1]. The sampler moves on R_mean, whose positivity
         # transform already contributes log(R_mean), so the Jacobian of the
         # map to R[1] is log(R[1]) - log(R_mean).
-        Turing.@addlogprob! logpdf(rt_prior, exp(log_R1)) +
-            log_R1 - log(R_mean)
+        Turing.@addlogprob! logpdf(rt_prior, exp(log_R[1])) +
+            log_R[1] - log(R_mean)
 
         # ── Initial conditions (seeding) ─────────────────────────────
         log_initial_infections ~ Normal(initial_infections_guess, 2.0)
-        growth = R_to_growth(exp(log_R1), gt_pmf)
+        r = R_to_growth(exp(log_R[1]), gt_pmf)
         if use_obs_scale
             frac_observed ~ obs_scale_prior
         end
@@ -473,11 +464,11 @@ Generative process:
             log_initial_infections - log(frac_observed) :
             log_initial_infections
         initial_infections = [
-            exp(log_seed_scale + growth * (s - 1 - seeding_time))
+            exp(log_seed_scale + r * (s - 1 - seeding_time))
                 for s in 1:seeding_time
         ]
 
-        R = fuse ? nothing : exp.(log_R)
+        R = exp.(log_R)
 
         # ── Generate infections (renewal equation) ───────────────────
         # Sample population if uncertain
@@ -486,45 +477,26 @@ Generative process:
         end
 
         if pop > 0
-            # SIR-like depletion: infections = S * (1 - exp(-R * infectiousness / S))
-            gt_len = length(gt_pmf)
-            T = promote_type(eltype(R), eltype(initial_infections), eltype(gt_pmf))
-            all_infections = Vector{T}(undef, seeding_time + total_times)
-            all_infections[1:seeding_time] .= initial_infections
-            cum_inf = sum(initial_infections)
-            # The depletion-adjusted Rt is the realised ratio of new
-            # infections to infectiousness, as in R's calculate_Rt (with its
-            # 1e-5 floor). R itself is the transmission Rt assuming a fully
-            # susceptible population (R's R / R_unadjusted split).
-            R_adjusted = Vector{T}(undef, total_times)
-
-            for s in 1:total_times
-                t = seeding_time + s
-                infectiousness = sum(
-                    all_infections[t - j] * gt_pmf[j]
-                        for j in 1:min(t - 1, gt_len)
-                )
-                use_pop = (pop_period == pop_all) ||
-                    (pop_period == pop_forecast && s > pop_start)
-                if use_pop
-                    susceptible = max(pop_floor, pop - cum_inf)
-                    exp_adj = exp(-R[s] * infectiousness / susceptible)
-                    all_infections[t] = susceptible * max(0.0, 1.0 - exp_adj)
-                else
-                    all_infections[t] = R[s] * infectiousness
-                end
-                R_adjusted[s] = all_infections[t] / (1.0e-5 + infectiousness)
-                cum_inf += all_infections[t]
-            end
+            # Depletion starts after `pop_start` days for `pop_forecast`.
+            free_days = pop_period == pop_all ? 0 : clamp(pop_start, 0, total_times)
+            run = _depleted_renewal(
+                gt_pmf, R, initial_infections, pop, pop_floor, free_days
+            )
+            run_infections = run.y
+            all_infections = vcat(initial_infections, run_infections)
+            # The depletion-adjusted Rt is the ratio of new infections to
+            # infectiousness, floored to avoid 0 / 0.
+            R_adjusted = run_infections ./ (1.0e-5 .+ run.pressure)
         else
-            all_infections = fuse ? nothing : renewal_infections(
-                    R, initial_infections, gt_pmf, total_times
-                )
+            all_infections = vcat(
+                initial_infections,
+                Recurrence(gt_pmf)(R; history = initial_infections)
+            )
             R_adjusted = R
         end
 
         # Extract post-seeding infections
-        infections = fuse ? nothing : all_infections[(seeding_time + 1):end]
+        infections = all_infections[(seeding_time + 1):end]
     else
         # ── Back-calculation (deconvolution without Rt) ──────────────
         # GP noise applied to shifted cases to recover infections
@@ -550,55 +522,46 @@ Generative process:
         elseif backcalc_prior == bc_none
             1.0e-5 .+ exp_noise
         elseif backcalc_prior == bc_growth_rate
-            inf_rw = Vector{eltype(exp_noise)}(undef, length(exp_noise))
-            inf_rw[1] = 1.0e-5 + shifted_cases[1] * exp_noise[1]
-            for t in 2:length(inf_rw)
-                inf_rw[t] = inf_rw[t - 1] * exp_noise[t]
-            end
-            inf_rw
+            first_infections = 1.0e-5 + shifted_cases[1] * exp_noise[1]
+            vcat(
+                first_infections,
+                first_infections .* cumprod(exp_noise[2:end])
+            )
         else
             error("Unknown backcalc prior: $backcalc_prior")
         end
         infections = all_infections[(seeding_time + 1):end]
 
-        gt_len = length(gt_pmf)
-        raw_R = [
-            all_infections[seeding_time + s] / (
-                1.0e-5 + sum(
-                    all_infections[seeding_time + s - j] * gt_pmf[j]
-                        for j in 1:min(seeding_time + s - 1, gt_len)
-                )
-            )
-                for s in 1:total_times
-        ]
-        R = [
-            Statistics.mean(
-                raw_R[max(1, s - backcalc_rt_half_window):min(total_times, s + backcalc_rt_half_window)]
-            )
-                for s in 1:total_times
-        ]
+        # Infectiousness at lag 1 onwards, so a lag-0 weight of zero.
+        pressure = Convolution(vcat(0.0, gt_pmf))(all_infections)
+        raw_R = all_infections[(seeding_time + 1):end] ./
+            (1.0e-5 .+ pressure[(seeding_time + 1):end])
+        days = 1:total_times
+        R = window_sums(
+            raw_R,
+            max.(1, days .- backcalc_rt_half_window),
+            min.(total_times, days .+ backcalc_rt_half_window)
+        ) ./ (
+            min.(total_times, days .+ backcalc_rt_half_window) .-
+                max.(1, days .- backcalc_rt_half_window) .+ 1
+        )
         log_R = log.(R)
         # No depletion adjustment in the back-calculation branch.
         R_adjusted = R
     end
 
     # ── Map to expected reports ──────────────────────────────────────
-    if fuse
-        expected_reports = nothing
-    else
-        # Convolve all infections, seeding period included, and keep the reports after it
-        expected_reports = convolve(all_infections, delay_pmf)[(seeding_time + 1):end]
-    end
+    # Convolve all infections, seeding period included, and keep the reports
+    # after it.
+    expected_reports = Convolution(delay_pmf)(all_infections)[(seeding_time + 1):end]
 
     # ── Day-of-week effect ───────────────────────────────────────────
     if use_week_effect
         week_effect ~ Dirichlet(fill(1.0, week_length))
         scaled_effect = week_effect .* week_length
-        if !fuse
-            expected_reports = apply_day_of_week(
-                expected_reports, scaled_effect, start_day, total_times
-            )
-        end
+        expected_reports = apply_day_of_week(
+            expected_reports, scaled_effect, start_day, total_times
+        )
     end
 
     # ── Observation scale (fraction reported) ────────────────────────
@@ -606,32 +569,27 @@ Generative process:
         if !use_rt
             frac_observed ~ obs_scale_prior
         end
-        if !fuse
-            expected_reports = expected_reports .* frac_observed
-        end
+        expected_reports = expected_reports .* frac_observed
     end
 
     # ── Truncation adjustment ─────────────────────────────────────
-    if !isnothing(trunc_uncertain)
-        trunc_params ~ _param_prior(trunc_uncertain)
-        if trunc_prior_weight != 1
-            Turing.@addlogprob! (trunc_prior_weight - 1) *
-                _prior_logpdf(trunc_uncertain, trunc_params)
-        end
-        trunc_rev_cmf = _uncertain_pmf(
-            [trunc_uncertain], [trunc_params], trunc_fixed_pmf,
-            reverse ∘ cumsum
-        )
+    if !isnothing(trunc)
+        trunc_params ~ trunc.prior
+        Turing.@addlogprob! _prior_weight_logp(trunc, trunc_params)
+        trunc_pmf = _delay_pmf(trunc, trunc_params)
     end
 
     # As in R, truncation only enters the likelihood: the reports returned
     # stay untruncated, and only observed days are truncated.
     obs_reports = expected_reports
-    if !isnothing(trunc_rev_cmf) && !fuse
-        obs_reports = [
-            expected_reports[t] * _trunc_factor(trunc_rev_cmf, n_times, t)
-                for t in 1:length(expected_reports)
-        ]
+    if !isnothing(trunc_pmf)
+        # Each observed day is scaled by the share of its reports made by the
+        # end of the data, and forecast days by one.
+        scale = vcat(
+            _reported_share(trunc_pmf, n_times),
+            ones(length(expected_reports) - n_times)
+        )
+        obs_reports = expected_reports .* scale
     end
 
     # ── Accumulation (e.g., weekly reporting) ────────────────────────
@@ -654,25 +612,10 @@ Generative process:
             obs_dispersion_prior; lower = 0.0
         )
         φ = 1.0 / reporting_overdispersion^2
-        if fuse
-            multiplier = _obs_multiplier(
-                use_week_effect ? scaled_effect : nothing, start_day,
-                use_obs_scale ? frac_observed : nothing, trunc_rev_cmf,
-                n_times
-            )
-            Turing.@addlogprob! obs_weight * _renewal_negbin_loglik(
-                log_R_linear, initial_infections, gt_pmf, delay_pmf, multiplier, φ,
-                cases, n_times
-            )
-        else
-            Turing.@addlogprob! obs_weight *
-                _negbin2_loglik(cases, obs_reports, φ, n_times)
-        end
+        Turing.@addlogprob! obs_weight *
+            _negbin2_loglik(cases, obs_reports, φ)
     else  # poisson
-        for t in 1:n_times
-            μ = max(obs_reports[t], 1.0e-6)
-            Turing.@addlogprob! obs_weight * _poisson_logpmf(cases[t], μ)
-        end
+        Turing.@addlogprob! obs_weight * _poisson_loglik(cases, obs_reports)
     end
 
     # ── Return generated quantities ──────────────────────────────────
@@ -702,91 +645,43 @@ function NegativeBinomial2(μ, φ)
     return NegativeBinomial(r, p)
 end
 
-"""
-    _negbin2_logpmf(y, μ, φ)
+# Mean of each observation, floored at 1e-6, for the first `length(obs.y)`
+# reports.
+_floored_means(obs::ObsData, reports) = max.(reports[1:length(obs.y)], 1.0e-6)
 
-Log-PMF of NegativeBinomial2(μ, φ) at y. AD-compatible: avoids
-constructing a NegativeBinomial distribution with tracked parameters.
-Uses the standard formula: log p(y|μ,φ) = logΓ(y+φ) - logΓ(φ) - logΓ(y+1)
-    + φ log(φ/(μ+φ)) + y log(μ/(μ+φ))
 """
-function _negbin2_logpmf(y::Int, μ, φ)
+    _negbin2_loglik(obs, reports, φ)
+
+Log likelihood of the counts `obs` under NegativeBinomial2(μ, φ), with the
+means `reports` floored at 1e-6. AD-compatible: avoids constructing a
+distribution with tracked parameters. Uses
+log p(y|μ,φ) = logΓ(y+φ) - logΓ(φ) - logΓ(y+1)
+    + φ log(φ/(μ+φ)) + y log(μ/(μ+φ)).
+"""
+function _negbin2_loglik(obs::ObsData, reports::AbstractVector, φ)
+    μ = _floored_means(obs, reports)
+    y = obs.yf
     # log1p keeps the derivatives finite at very large means, where
     # reverse-mode AD of `log(φ / (μ + φ))` underflows to zero.
-    return loggamma(y + φ) - loggamma(φ) - _log_factorial(y) -
-        φ * log1p(μ / φ) - y * log1p(φ / μ)
+    return sum(@. loggamma(y + φ) - φ * log1p(μ / φ) - y * log1p(φ / μ)) -
+        length(y) * loggamma(φ) - obs.log_factorials
 end
 
-# Unlike `logpdf(Poisson(μ), y)`, a NaN mean gives a NaN log density, which
-# the sampler rejects, rather than an error.
-_poisson_logpmf(y::Int, μ) = y * log(μ) - μ - _log_factorial(y)
-
-const _LOG_FACTORIALS = [loggamma(k + 1.0) for k in 0:10_000]
-_log_factorial(y::Int) =
-    y < length(_LOG_FACTORIALS) ? _LOG_FACTORIALS[y + 1] : loggamma(y + 1.0)
-
 """
-    _negbin2_loglik(cases, reports, φ, n)
+    _poisson_loglik(obs, reports)
 
-Sum of `_negbin2_logpmf` over the first `n` observations, with the mean
-floored at 1e-6.
+Log likelihood of the counts `obs` under Poisson(μ), with the means
+`reports` floored at 1e-6. Unlike `logpdf(Poisson(μ), y)`, a NaN mean gives a
+NaN log density, which the sampler rejects, rather than an error.
 """
-function _negbin2_loglik(cases::AbstractVector{Int}, reports::AbstractVector, φ, n::Int)
-    total = zero(promote_type(eltype(reports), typeof(φ)))
-    for t in 1:n
-        total += _negbin2_logpmf(cases[t], max(reports[t], 1.0e-6), φ)
-    end
-    return total
+function _poisson_loglik(obs::ObsData, reports::AbstractVector)
+    μ = _floored_means(obs, reports)
+    return sum(@. obs.yf * log(μ) - μ) - obs.log_factorials
 end
 
 # ── Observation scaling ──────────────────────────────────────────────────
 
-# Scaling of the expected reports on each of the `n` observed days by the
-# day-of-week effect, the fraction observed and truncation, each of which
-# may be `nothing`.
-function _obs_multiplier(week_effect, start_day, frac_observed, trunc_rev_cmf, n)
-    return [
-        _week_factor(week_effect, start_day, t) * something(frac_observed, 1.0) *
-            _trunc_factor(trunc_rev_cmf, n, t)
-            for t in 1:n
-    ]
-end
-
-_week_factor(::Nothing, start_day, t) = 1.0
-_week_factor(effect, start_day, t) = effect[mod1(start_day + t - 1, 7)]
-
-# Truncation scaling of day `t` of `n` observed days.
-_trunc_factor(::Nothing, n, t) = 1.0
-function _trunc_factor(rev_cmf, n, t)
-    days_from_end = n - t
-    return 0 <= days_from_end < length(rev_cmf) ?
-        rev_cmf[length(rev_cmf) - days_from_end] : one(eltype(rev_cmf))
-end
-
 # ── Linear predictor of log Rt ──────────────────────────────────────────
-
-# log Rt = intercept + A_gp * c_gp + A_bp * c_bp, where each term is
-# `nothing` or a (design matrix, coefficients) pair.
-struct LogLinearRt{T, G, B}
-    intercept::T
-    gp::G
-    bp::B
-    n::Int
-end
-
-_term_values(::Nothing) = 0.0
-_term_values((A, c)) = A * c
-_term_at(::Nothing, t) = 0.0
-_term_at((A, c), t) = LinearAlgebra.dot(view(A, t, :), c)
-_primal_term(::Nothing) = nothing
-_primal_term((A, c)) = (A, ForwardDiff.value.(c))
-
-_log_rt(x::LogLinearRt) =
-    fill(x.intercept, x.n) .+ _term_values(x.gp) .+ _term_values(x.bp)
-_log_rt_at(x::LogLinearRt, t) = x.intercept + _term_at(x.gp, t) + _term_at(x.bp, t)
-_primal(x::LogLinearRt) = LogLinearRt(
-    ForwardDiff.value(x.intercept), _primal_term(x.gp), _primal_term(x.bp), x.n
-)
 
 # Design matrices of the GP and breakpoint terms of log Rt over
 # `total_times` days. A non-stationary GP enters as the cumulative sum of
@@ -815,147 +710,6 @@ function _rt_design(
     return (; gp, bp)
 end
 
-# ── Renewal to likelihood in one step ───────────────────────────────────
-
-"""
-    _renewal_negbin_loglik(log_R, initial_infections, gt_pmf, delay_pmf,
-                           multiplier, φ, cases, n)
-
-Negative binomial log likelihood of the first `n` cases, with means from
-the renewal equation with Rt `exp.(_log_rt(log_R))`, the delay convolution
-and a per-day `multiplier` (day of week, fraction observed, truncation):
-the same as composing `renewal_infections`, `convolve` and
-`_negbin2_loglik`.
-"""
-function _renewal_negbin_loglik(
-        log_R, initial_infections, gt_pmf, delay_pmf,
-        multiplier, φ, cases, n
-    )
-    seeding_time = length(initial_infections)
-    R = exp.(_log_rt(log_R))
-    infections = renewal_infections(R, initial_infections, gt_pmf, n)
-    reports = convolve(infections, delay_pmf)[(seeding_time + 1):end]
-    return _negbin2_loglik(cases, reports .* multiplier[1:n], φ, n)
-end
-
-# With ForwardDiff, every intermediate vector would hold one partial per
-# model parameter. Computing the likelihood on plain numbers and its
-# gradient by a hand-written reverse pass leaves a single dot product per
-# input for the partials.
-function _renewal_negbin_loglik(
-        log_R::LogLinearRt{<:ForwardDiff.Dual{T}},
-        initial_infections, gt_pmf, delay_pmf, multiplier, φ, cases, n
-    ) where {T}
-    v = ForwardDiff.value
-    Rv = exp.(_log_rt(_primal(log_R)))
-    ll, dR, dinit, dg, dd, dm, dφ = _renewal_negbin_adjoint(
-        Rv, v.(initial_infections), v.(gt_pmf), v.(delay_pmf),
-        v.(multiplier), v(φ), cases, n
-    )
-    dlog_R = dR .* Rv
-    partials = sum(dlog_R) * ForwardDiff.partials(log_R.intercept)
-    for term in (log_R.gp, log_R.bp)
-        isnothing(term) && continue
-        partials = _add_partials(partials, term[1]' * dlog_R, term[2])
-    end
-    partials = _add_partials(partials, dinit, initial_infections)
-    partials = _add_partials(partials, dg, gt_pmf)
-    partials = _add_partials(partials, dd, delay_pmf)
-    partials = _add_partials(partials, dm, view(multiplier, 1:n))
-    partials = _add_partials(partials, dφ, φ)
-    return ForwardDiff.Dual{T}(ll, partials)
-end
-
-# Log likelihood and its gradient with respect to each input, for the
-# composition in `_renewal_negbin_loglik`, on plain numbers.
-function _renewal_negbin_adjoint(Rv, initv, g, d, m, φv, cases, n::Int)
-    s = length(initv)
-    G, K = length(g), length(d)
-    N = s + n
-    @assert length(Rv) >= n && length(m) >= n && length(cases) >= n
-
-    # Forward pass: renewal, convolution, likelihood.
-    I = Vector{Float64}(undef, N)
-    I[1:s] .= initv
-    infectiousness = Vector{Float64}(undef, n)
-    @inbounds for t in 1:n
-        u = s + t
-        acc = 0.0
-        @simd for j in 1:min(u - 1, G)
-            acc = muladd(I[u - j], g[j], acc)
-        end
-        infectiousness[t] = acc
-        I[u] = Rv[t] * acc
-    end
-    base = Vector{Float64}(undef, n)
-    @inbounds for t in 1:n
-        u = s + t
-        acc = 0.0
-        @simd for j in 1:min(u, K)
-            acc = muladd(I[u - j + 1], d[j], acc)
-        end
-        base[t] = acc
-    end
-    # The terms of `_negbin2_logpmf` that depend on φ alone are summed once.
-    ll = n * (φv * log(φv) - loggamma(φv))
-    dφ = n * (log(φv) + 1 - digamma(φv))
-    dbase = Vector{Float64}(undef, n)
-    dm = Vector{Float64}(undef, n)
-    @inbounds for t in 1:n
-        y = cases[t]
-        μ_raw = base[t] * m[t]
-        μ = max(μ_raw, 1.0e-6)
-        log_μφ = log(μ + φv)
-        ll += loggamma(y + φv) - _log_factorial(y) + y * log(μ) -
-            (φv + y) * log_μφ
-        dμ = μ_raw > 1.0e-6 ? y / μ - (y + φv) / (μ + φv) : 0.0
-        dφ += digamma(y + φv) - log_μφ - (φv + y) / (μ + φv)
-        dbase[t] = dμ * m[t]
-        dm[t] = dμ * base[t]
-    end
-
-    # Reverse pass through the convolution, base[t] = Σⱼ I[s + t - j + 1] d[j].
-    dI = Vector{Float64}(undef, N)
-    @inbounds for v in 1:N
-        acc = 0.0
-        @simd for t in max(1, v - s):min(n, v - s + K - 1)
-            acc = muladd(dbase[t], d[s + t - v + 1], acc)
-        end
-        dI[v] = acc
-    end
-    dd = Vector{Float64}(undef, K)
-    @inbounds for j in 1:K
-        acc = 0.0
-        @simd for t in max(1, j - s):n
-            acc = muladd(dbase[t], I[s + t - j + 1], acc)
-        end
-        dd[j] = acc
-    end
-    # ... and through the renewal equation, from the last day back.
-    dR = zeros(length(Rv))
-    dg = zeros(G)
-    @inbounds for t in n:-1:1
-        u = s + t
-        dR[t] = dI[u] * infectiousness[t]
-        da = dI[u] * Rv[t]
-        @simd ivdep for j in 1:min(u - 1, G)
-            dI[u - j] = muladd(da, g[j], dI[u - j])
-            dg[j] = muladd(da, I[u - j], dg[j])
-        end
-    end
-    return ll, dR, dI[1:s], dg, dd, dm, dφ
-end
-
-_add_partials(p, grad, x) = p
-_add_partials(p, grad::Real, x::ForwardDiff.Dual) =
-    p + grad * ForwardDiff.partials(x)
-function _add_partials(p, grad, x::AbstractVector{<:ForwardDiff.Dual})
-    for i in eachindex(grad)
-        p += grad[i] * ForwardDiff.partials(x[i])
-    end
-    return p
-end
-
 # ── Secondary observation recursion ──────────────────────────────────────
 
 """
@@ -971,111 +725,90 @@ boolean flags come from [`secondary_opts`](@ref):
 - `historic`       — add (`primary_hist_additive`) or subtract the convolved history
 - `current`        — add (`primary_current_additive`) or subtract the current primary
 
-For `incidence` this returns `conv_primary`; for `prevalence` it returns the
-running balance `prev − outflow + inflow` (i.e. occupancy), not merely the
-cumulative outflow. AD-safe (works with ForwardDiff dual numbers).
+For `incidence` (a flow) this returns `conv_primary`; for `prevalence` (a
+stock) it returns the running balance `prev − outflow + inflow`, i.e.
+occupancy. Both are floored at `eps` by `Transform(max, eps)`, so the stock
+never goes negative.
 """
-function calculate_secondary(
-        scaled_primary::AbstractVector,
-        conv_primary::AbstractVector,
-        cumulative::Bool,
-        historic::Bool,
-        primary_hist_additive::Bool,
-        current::Bool,
-        primary_current_additive::Bool;
-        eps::Real = 1.0e-6
+calculate_secondary(
+    scaled_primary::AbstractVector, conv_primary::AbstractVector,
+    cumulative::Bool, historic::Bool, primary_hist_additive::Bool,
+    current::Bool, primary_current_additive::Bool; eps::Real = 1.0e-6
+) = _expected_secondary(
+    SecondaryOpts(;
+        cumulative, historic, primary_hist_additive, current,
+        primary_current_additive
+    ),
+    scaled_primary, conv_primary; eps
+)
+
+# The expected secondary series of `sec` from a scaled primary series and its
+# delay convolution. Shared by the model, `simulate_secondary` and
+# `forecast_secondary`.
+function _expected_secondary(
+        sec::SecondaryOpts, scaled_primary::AbstractVector,
+        conv_primary::AbstractVector; eps::Real = 1.0e-6
     )
-    n = length(scaled_primary)
-    T = promote_type(eltype(scaled_primary), eltype(conv_primary), typeof(eps))
-    expected = Vector{T}(undef, n)
-    for i in 1:n
-        s = T(eps)
-        if cumulative && i > 1
-            s += expected[i - 1]
-        end
-        if historic
-            s = primary_hist_additive ? s + conv_primary[i] :
-                max(T(eps), s - conv_primary[i])
-        end
-        if current
-            s = primary_current_additive ? s + scaled_primary[i] :
-                max(T(eps), s - scaled_primary[i])
-        end
-        expected[i] = s
-    end
-    return expected
+    sign(additive) = additive ? 1 : -1
+    hist_delta = (sec.historic ? sign(sec.primary_hist_additive) : 0) .*
+        conv_primary
+    current_delta = (sec.current ? sign(sec.primary_current_additive) : 0) .*
+        scaled_primary
+    # a stock carries its previous value (kernel 1), a flow does not (kernel 0).
+    # Each term is followed by its own floor, as in R.
+    stock = Recurrence(
+        [Float64(sec.cumulative)];
+        modifiers = (
+            Transform(+, TimeVarying(hist_delta)), Transform(max, eps),
+            Transform(+, TimeVarying(current_delta)), Transform(max, eps),
+        )
+    )
+    return stock(;
+        history = [0.0], add = eps, stop = length(scaled_primary)
+    )
 end
 
 # ── Secondary observations model ─────────────────────────────────────────
 
+# `conv_primary` is the delay convolution of `primary` when the delay is
+# fixed (it is linear, so it scales with `frac`), and `nothing` otherwise.
+# `week_idx` is the day of the week of each day, or `nothing` without effects.
 @model function secondary_model(
-        primary::AbstractVector{Int},
-        secondary::AbstractVector{Int},
-        delay_uncertain::Vector{UncertainDistribution},
-        delay_fixed_pmf::AbstractVector{Float64},
-        delay_prior_weight::Float64,
-        n_obs::Int,
+        primary::AbstractVector{<:Real},
+        conv_primary::Union{Nothing, AbstractVector{<:Real}},
+        secondary::ObsData,
+        delay::UncertainDelays,
         burn_in::Int,
         obs_family::ObsFamily,
-        # Secondary model structure flags
-        cumulative::Bool,
-        historic::Bool,
-        primary_hist_additive::Bool,
-        current::Bool,
-        primary_current_additive::Bool,
-        # Day-of-week
-        use_week_effect::Bool,
+        sec::SecondaryOpts,
+        week_idx::Union{Nothing, AbstractVector{Int}},
         week_length::Int,
-        start_day::Int,
-        # Frac prior
         frac_prior::Distribution
     )
     frac ~ frac_prior
-    n_total = length(primary)
+    scaled_primary = frac .* primary
 
-    delay_pmf = delay_fixed_pmf
-    if !isempty(delay_uncertain)
-        delay_params = Vector{Any}(undef, length(delay_uncertain))
-        for (ci, ud) in enumerate(delay_uncertain)
-            delay_params[ci] ~ _param_prior(ud)
-            if delay_prior_weight != 1
-                Turing.@addlogprob! (delay_prior_weight - 1) *
-                    _prior_logpdf(ud, delay_params[ci])
-            end
-        end
-        delay_pmf = _uncertain_pmf(delay_uncertain, delay_params, delay_fixed_pmf)
+    conv = if isnothing(conv_primary)
+        delay_params ~ delay.prior
+        Turing.@addlogprob! _prior_weight_logp(delay, delay_params)
+        Convolution(_delay_pmf(delay, delay_params))(scaled_primary)
+    else
+        frac .* conv_primary
     end
-    scaled_primary = frac .* Float64.(primary)
-    conv_primary = convolve(scaled_primary, delay_pmf)
-
-    # Calculate secondary using the shared calculate_secondary recursion
-    expected = calculate_secondary(
-        scaled_primary, conv_primary,
-        cumulative, historic, primary_hist_additive,
-        current, primary_current_additive
-    )
+    expected = _expected_secondary(sec, scaled_primary, conv)
 
     # Day-of-week effects
-    if use_week_effect
+    if !isnothing(week_idx)
         week_effect ~ Dirichlet(fill(1.0, week_length))
-        scaled_effect = week_effect .* week_length
-        expected = apply_day_of_week(
-            expected, scaled_effect, start_day, n_total
-        )
+        expected = expected .* (week_effect .* week_length)[week_idx]
     end
 
     if obs_family == negbin
         overdispersion ~ truncated(Normal(0.0, 0.25); lower = 0.0)
         φ = 1.0 / overdispersion^2
-        for t in 1:n_obs
-            μ = max(expected[burn_in + t], 1.0e-6)
-            Turing.@addlogprob! _negbin2_logpmf(secondary[t], μ, φ)
-        end
+        Turing.@addlogprob! _negbin2_loglik(secondary, expected[(burn_in + 1):end], φ)
     else
-        for t in 1:n_obs
-            μ = max(expected[burn_in + t], 1.0e-6)
-            secondary[t] ~ Poisson(μ)
-        end
+        Turing.@addlogprob! _poisson_loglik(secondary, expected[(burn_in + 1):end])
     end
 
     return (expected = expected,)
@@ -1083,68 +816,44 @@ end
 
 # ── Truncation estimation model ──────────────────────────────────────────
 
-"""
-    _truncate_obs(reports, rev_cmf, reconstruct) -> Vector
-
-Apply (or, when `reconstruct`, reverse) right-truncation to the final
-`length(rev_cmf)` entries of `reports`, mirroring EpiNow2's Stan
-`truncate_obs`. `rev_cmf` is the reversed cumulative truncation mass, so the
-most recent entry is scaled by the smallest reporting fraction.
-"""
-function _truncate_obs(reports, rev_cmf, reconstruct::Bool)
-    t = length(reports)
-    trunc_max = length(rev_cmf)
-    joint_max = min(t, trunc_max)
-    first_t = t - joint_max + 1
-    first_trunc = trunc_max - joint_max + 1
-    return [
-        k < first_t ? reports[k] :
-            (
-                reconstruct ? reports[k] / rev_cmf[first_trunc + k - first_t] :
-                reports[k] * rev_cmf[first_trunc + k - first_t]
-            )
-            for k in 1:t
-    ]
-end
+# Share of each of the last `n` days' reports made by the end of the series:
+# the transposed delay convolution of ones, which is `sum(pmf)` beyond the
+# PMF's length.
+_reported_share(pmf, n) = Convolution(pmf)'(ones(n))
 
 """
-    truncation_model(obs, obs_dist, trunc, trunc_fixed_pmf, family,
-                     dispersion_prior, noise_prior, likelihood, prior_weight)
+    truncation_model(final, counts, days, shifted, trunc, family,
+                     dispersion_prior, noise_prior)
 
 Turing model for `estimate_truncation()`, following R's
-`estimate_truncation.stan`. The most complete (last) snapshot is
+`estimate_truncation.stan`. The most complete (last) snapshot `final` is
 reconstructed without truncation, truncation is re-applied to map it onto
 each earlier snapshot, and the earlier snapshots are observed with negative
 binomial or Poisson noise around that, plus an additive `sigma`.
 
-`trunc` is the uncertain truncation distribution, or `nothing` when the
-truncation PMF `trunc_fixed_pmf` (from delay 0) is fixed.
+The observations of the earlier snapshots are stacked in `counts`. `days`
+gives the day of `final` that each maps to, and `shifted` the day of `final`
+that is as far from the end of the series as the observation is from the end
+of its snapshot, whose reported share applies to it.
+`trunc` is the truncation delay, uncertain or fixed.
 """
 @model function truncation_model(
-        obs::Matrix{Float64},
-        obs_dist::Vector{Int},
-        trunc::Union{UncertainDistribution, Nothing},
-        trunc_fixed_pmf::AbstractVector{Float64},
+        final::Vector{Float64},
+        counts::ObsData,
+        days::Vector{Int},
+        shifted::Vector{Int},
+        trunc::UncertainDelays,
         family::ObsFamily,
         dispersion_prior::Distribution,
-        noise_prior::Distribution,
-        likelihood::Bool,
-        prior_weight::Float64
+        noise_prior::Distribution
     )
-    n_times, obs_sets = size(obs)
-
-    trunc_pmf = if isnothing(trunc)
-        trunc_fixed_pmf
+    trunc_pmf = if isempty(trunc.uncertain)
+        trunc.fixed_pmf
     else
-        trunc_params ~ _param_prior(trunc)
-        if prior_weight != 1
-            Turing.@addlogprob! (prior_weight - 1) *
-                _prior_logpdf(trunc, trunc_params)
-        end
-        _uncertain_pmf([trunc], [trunc_params], trunc_fixed_pmf)
+        trunc_params ~ trunc.prior
+        Turing.@addlogprob! _prior_weight_logp(trunc, trunc_params)
+        _delay_pmf(trunc, trunc_params)
     end
-    max_trunc = length(trunc_pmf) - 1
-    trunc_rev_cmf = reverse(cumsum(trunc_pmf))
 
     if family == negbin
         reporting_overdispersion ~ truncated(dispersion_prior; lower = 0.0)
@@ -1154,26 +863,13 @@ truncation PMF `trunc_fixed_pmf` (from delay 0) is fixed.
 
     # Reconstruct the most complete (last) snapshot without truncation, then
     # re-apply truncation to map it back onto each earlier snapshot.
-    last_obs = _truncate_obs(obs[:, obs_sets], trunc_rev_cmf, true)
-
-    if likelihood
-        for i in 1:(obs_sets - 1)
-            end_t = n_times - obs_dist[i]
-            start_t = max(1, end_t - max_trunc)
-            expected = _truncate_obs(
-                last_obs[start_t:end_t], trunc_rev_cmf, false
-            ) .+ sigma
-            for (j, idx) in enumerate(start_t:end_t)
-                μ = max(expected[j], 1.0e-6)
-                y = round(Int, obs[idx, i])
-                Turing.@addlogprob! family == negbin ?
-                    _negbin2_logpmf(y, μ, φ) : _poisson_logpmf(y, μ)
-            end
-        end
-    end
+    share = _reported_share(trunc_pmf, length(final))
+    expected = (final ./ share)[days] .* share[shifted] .+ sigma
+    Turing.@addlogprob! family == negbin ?
+        _negbin2_loglik(counts, expected, φ) : _poisson_loglik(counts, expected)
 
     return (
-        trunc_params = isnothing(trunc) ? Float64[] : trunc_params,
+        trunc_params = isempty(trunc.uncertain) ? Float64[] : trunc_params,
         trunc_pmf = trunc_pmf,
     )
 end
@@ -1192,12 +888,14 @@ function _shifted_cases(confirm, shift::Int, window::Int, horizon::Int)
         zeros(window + shift), Float64.(confirm), fill(NaN, horizon)
     )
     n = length(x)
-    moved = [i + shift <= n ? x[i + shift] : NaN for i in 1:n]
+    moved = vcat(x[(shift + 1):end], fill(NaN, shift))
+    known = .!isnan.(moved)
     ahead = window ÷ 2
-    smoothed = map(1:n) do i
-        vals = filter(!isnan, moved[max(1, i + ahead - window + 1):min(n, i + ahead)])
-        isempty(vals) ? NaN : Statistics.mean(vals)
-    end
+    stops = (1:n) .+ ahead
+    starts = stops .- window .+ 1
+    # Mean of the known values in each window (NaN where there are none)
+    smoothed = window_sums(replace(moved, NaN => 0.0), starts, stops) ./
+        window_sums(Float64.(known), starts, stops)
     present = findall(!isnan, smoothed)
     final = present[max(1, length(present) - window):end]
     t = 1:length(final)
@@ -1240,42 +938,35 @@ function assemble_model(
     n_forecast = forecast.horizon
     total_times = n_times + n_forecast
 
-    # Extract uncertain distribution components
-    gt_uncertain = _extract_uncertain(generation_time.dist)
-    delay_uncertain = _extract_uncertain(delays.dist)
-
     # Fixed components are discretised now. With uncertain components the
     # PMFs below are placeholders at the prior means; the model recomputes
     # them from the sampled parameters, convolved with the fixed part.
     # The generation time PMF drops P(GT = 0) because gt_pmf[s] weights
     # infections[t - s] in the renewal equation.
-    gt_fixed_pmf = _fixed_pmf(generation_time.dist)
-    delay_fixed_pmf = _fixed_pmf(delays.dist)
-    gt_pmf = _drop_zero_delay(
-        _uncertain_pmf(
-            gt_uncertain, _prior_means.(gt_uncertain), gt_fixed_pmf
-        )
+    gt = UncertainDelays(
+        generation_time.dist, generation_time.weight_prior ? n_times : 1.0;
+        post = _drop_zero_delay
     )
-    delay_pmf = _uncertain_pmf(
-        delay_uncertain, _prior_means.(delay_uncertain), delay_fixed_pmf
-    )
+    delay = UncertainDelays(delays.dist, delays.weight_prior ? n_times : 1.0)
+    gt_pmf = _delay_pmf(gt, _prior_means(gt))
+    delay_pmf = _delay_pmf(delay, _prior_means(delay))
 
     # Truncation: fixed, uncertain, or none. Uncertain parts are sampled in
     # the model and convolved with the fixed parts, as for the delays.
-    trunc_uncertain_parts = _extract_uncertain(truncation.dist)
-    length(trunc_uncertain_parts) <= 1 || throw(
+    length(_extract_uncertain(truncation.dist)) <= 1 || throw(
         ArgumentError("Only one uncertain truncation distribution is supported")
     )
-    trunc_uncertain = isempty(trunc_uncertain_parts) ? nothing :
-        only(trunc_uncertain_parts)
-    trunc_fixed_pmf = _fixed_pmf(truncation.dist)
-    trunc_rev_cmf = if trunc_uncertain !== nothing
+    trunc = if !isempty(_extract_uncertain(truncation.dist))
+        UncertainDelays(
+            truncation.dist, truncation.weight_prior ? n_times : 1.0
+        )
+    end
+    trunc_pmf = if !isnothing(trunc)
         nothing  # model will compute from sampled params
     elseif truncation.dist isa Dirac && truncation.dist.value == 0.0
         nothing  # no truncation
     else
-        trunc_pmf = discretise(truncation.dist).pmf
-        reverse(cumsum(trunc_pmf))
+        discretise(truncation.dist).pmf
     end
 
     # Seeding time as R's `get_seeding_time()`: the rounded sum of the delay
@@ -1349,7 +1040,7 @@ function assemble_model(
         end
         steps
     else
-        bp_cumsum = cumsum(data.breakpoints)
+        bp_cumsum = cumsum(rt.use_breakpoints ? data.breakpoints : zero(data.breakpoints))
         vcat(bp_cumsum, fill(bp_cumsum[end], n_forecast))
     end
     bp_n = maximum(bps)
@@ -1364,61 +1055,55 @@ function assemble_model(
     )
 
     model = infections_model(
-        data.confirm,
-        gt_pmf,
-        delay_pmf,
-        n_times,
-        n_forecast,
-        seeding_time,
-        initial_infections_guess,
-        basis_matrix,
-        rt.use_rt,
-        use_gp,
-        gp_n_basis,
-        gp_boundary,
-        gp.kernel,
-        gp.matern_order,
-        rt.gp_on,
-        noise_terms,
-        obs.week_effect,
-        obs.week_length,
-        start_day,
-        obs.family,
-        use_obs_scale,
-        data.accumulate,
+        ObsData(data.confirm),
         rt.pop isa Distribution ? 0.0 : Float64(rt.pop),
         rt.pop isa Distribution ? rt.pop : nothing,
-        rt.pop_period,
-        rt.pop_floor,
-        n_times,  # n_non_horizon (observations period)
-        # Depletion for `pop_forecast` starts where Rt stops being
-        # estimated, as R's `ot - ht`.
-        n_times + fixed_offset,  # pop_start
-        # Priors
-        _positive_prior(rt.prior),
-        gp.alpha,
-        gp.ls,
-        obs.dispersion,
-        obs_scale_prior,
-        gt_uncertain,
-        delay_uncertain,
-        trunc_rev_cmf,
-        trunc_uncertain,
-        obs.likelihood ? obs.weight : 0.0,
-        bp_n,
-        bps,
-        shifted_cases,
-        backcalc.prior,
-        div(backcalc.rt_window - 1, 2),
-        gt_fixed_pmf,
-        delay_fixed_pmf,
-        trunc_fixed_pmf,
-        generation_time.weight_prior ? Float64(n_times) : 1.0,
-        delays.weight_prior ? Float64(n_times) : 1.0,
-        truncation.weight_prior ? Float64(n_times) : 1.0,
-        _rt_design(
-            rt.use_rt ? basis_matrix : nothing, stationary, total_times,
-            n_times, bp_n, bps
+        (;
+            gt_pmf = gt_pmf,
+            delay_pmf = delay_pmf,
+            n_times = n_times,
+            n_forecast = n_forecast,
+            seeding_time = seeding_time,
+            initial_infections_guess = initial_infections_guess,
+            hsgp_basis_matrix = basis_matrix,
+            use_rt = rt.use_rt,
+            use_gp = use_gp,
+            gp_n_basis = gp_n_basis,
+            gp_boundary = gp_boundary,
+            gp_kernel = gp.kernel,
+            gp_matern_order = gp.matern_order,
+            gp_on = rt.gp_on,
+            n_noise_terms = noise_terms,
+            use_week_effect = obs.week_effect,
+            week_length = obs.week_length,
+            start_day = start_day,
+            obs_family = obs.family,
+            use_obs_scale = use_obs_scale,
+            accumulate = _forecast_accumulate(
+                data.accumulate, forecast.horizon, forecast.accumulate
+            ),
+            pop_period = rt.pop_period,
+            pop_floor = rt.pop_floor,
+            pop_start = n_times + fixed_offset,
+            rt_prior = _positive_prior(rt.prior),
+            gp_alpha_prior = gp.alpha,
+            gp_ls_prior = gp.ls,
+            obs_dispersion_prior = obs.dispersion,
+            obs_scale_prior = obs_scale_prior,
+            gt = gt,
+            delay = delay,
+            trunc_pmf = trunc_pmf,
+            trunc = trunc,
+            obs_weight = obs.likelihood ? obs.weight : 0.0,
+            bp_n = bp_n,
+            bps = bps,
+            shifted_cases = shifted_cases,
+            backcalc_prior = backcalc.prior,
+            backcalc_rt_half_window = div(backcalc.rt_window - 1, 2),
+            rt_design = _rt_design(
+                rt.use_rt ? basis_matrix : nothing, stationary, total_times,
+                n_times, bp_n, bps
+            ),
         )
     )
 
@@ -1498,41 +1183,17 @@ function _drop_zero_delay(pmf::AbstractVector)
     return stripped ./ sum(stripped)
 end
 
-# R_to_growth and supporting functions adapted from EpiAware.jl
-# (CDCgov/Rt-without-renewal), licensed under Apache License 2.0.
-# See: https://github.com/CDCgov/Rt-without-renewal
-
 """
-    _neg_mgf(r, w)
-
-Negative moment generating function of the generation interval: Σ w[i] * exp(-r*i).
-"""
-_neg_mgf(r, w) = sum(w[i] * exp(-r * i) for i in eachindex(w))
-
-"""
-    _dneg_mgf_dr(r, w)
-
-Derivative of the negative MGF w.r.t. r.
-"""
-_dneg_mgf_dr(r, w) = -sum(w[i] * i * exp(-r * i) for i in eachindex(w))
-
-"""
-    R_to_growth(R, gt_pmf; newton_steps = 2)
+    R_to_growth(R, gt_pmf)
 
 Convert a reproduction number to an exponential growth rate by solving
 `M(-r) = 1 / R`, where `M` is the moment generating function of the
 generation time. The inverse of [`growth_to_R`](@ref).
 
-A fixed number of Newton steps from a small-growth-rate approximation keeps
-the calculation differentiable with automatic differentiation.
-
 # Arguments
 - `R`: the reproduction number.
 - `gt_pmf`: generation time probability mass function, with `gt_pmf[i]` the
   probability of a generation time of `i` days.
-
-# Keyword Arguments
-- `newton_steps`: number of Newton steps (default 2).
 
 # Examples
 
@@ -1541,30 +1202,19 @@ using EpiNow2
 R_to_growth(1.5, [0.2, 0.5, 0.3])
 ```
 """
-function R_to_growth(R, gt_pmf; newton_steps::Int = 2)
-    n = length(gt_pmf)
-    mean_gt = sum(gt_pmf[i] * i for i in 1:n)
-    # Small-r approximation as initial guess
-    r = (R - 1) / (R * mean_gt)
-    # Fixed Newton steps (AD-safe: deterministic loop count)
-    for _ in 1:newton_steps
-        r -= (R * _neg_mgf(r, gt_pmf) - 1) / (R * _dneg_mgf_dr(r, gt_pmf))
-    end
-    return r
+R_to_growth(R, gt_pmf) = growth(Recurrence(gt_pmf), R).rate
+
+# The priors of several uncertain distributions as one product, parameters
+# in order. The priors stay in tuples so that their types are known to the
+# compiler, which reverse-mode AD relies on, and Bijectors builds the
+# transform with a specialised method.
+_joint_prior(uncertain::Tuple) = Distributions.ProductDistribution(
+    _all_priors(uncertain)
+)
+_all_priors(::Tuple{}) = ()
+function _all_priors(uncertain::Tuple)
+    return (first(uncertain).param_priors..., _all_priors(Base.tail(uncertain))...)
 end
-
-# Joint prior of an uncertain distribution's parameters. A tuple of priors
-# keeps their types concrete, so Bijectors builds the transform with a
-# specialised method; a vector of mixed prior types costs about a fifth of
-# the log density.
-_param_prior(ud::UncertainDistribution) =
-    Distributions.ProductDistribution(Tuple(ud.param_priors))
-
-# Log density of an uncertain distribution's parameter priors.
-_prior_logpdf(ud::UncertainDistribution, θ) =
-    sum(logpdf(p, θ[i]) for (i, p) in enumerate(ud.param_priors))
-
-_prior_means(ud::UncertainDistribution) = [mean(p) for p in ud.param_priors]
 
 # PMF (from delay 0) of the fixed components of a delay specification.
 _fixed_pmf(d::UncertainDistribution) = [1.0]
@@ -1575,27 +1225,48 @@ function _fixed_pmf(d::CompositeDelay)
 end
 _fixed_pmf(d) = discretise(d).pmf
 
-# PMF (from delay 0) of uncertain components at parameters `θs`,
-# convolved with the PMF of the fixed components and passed through `post`.
-function _uncertain_pmf(uncertain, θs, fixed_pmf, post = identity)
-    θ = isempty(θs) ? Float64[] : reduce(vcat, θs)
-    pmf_at(x) = post(_composite_pmf(uncertain, _split_like(x, θs), fixed_pmf))
+# The weight of the prior enters as extra log density.
+function _prior_weight_logp(d::UncertainDelays, θ)
+    return d.weight == 1 ? zero(eltype(θ)) : (d.weight - 1) * logpdf(d.prior, θ)
+end
+
+_near_means(d::UncertainDelays) = reduce(
+    vcat, (collect(_near_prior_mean.(ud.param_priors)) for ud in d.uncertain);
+    init = Float64[]
+)
+_prior_means(d::UncertainDelays) = reduce(
+    vcat, ([mean(p) for p in ud.param_priors] for ud in d.uncertain);
+    init = Float64[]
+)
+
+# PMF (from delay 0) of the uncertain components at the parameters `θ` of
+# all of them in one vector, as they are sampled, convolved with the PMF of
+# the fixed components and passed through `post`.
+function _delay_pmf(d::UncertainDelays, θ::AbstractVector)
+    pmf_at(x) = d.post(
+        _composite_pmf(d.uncertain, _split_params(x, d.uncertain), d.fixed_pmf)
+    )
     θ isa AbstractVector{<:ForwardDiff.Dual} || return pmf_at(θ)
-    return _pmf_chain_rule(pmf_at, θ, uncertain, fixed_pmf, post)
+    return _pmf_chain_rule(pmf_at, θ, d.uncertain, d.fixed_pmf, d.post)
 end
 
-function _composite_pmf(uncertain, θs, fixed_pmf)
-    pmf = fixed_pmf
-    for (ud, θ) in zip(uncertain, θs)
-        pmf = _convolve_pmfs(pmf, discretise_ad(ud.constructor(θ...), Int(ud.max)))
-    end
-    return pmf
+_split_params(x, ::Tuple{}, o = 0) = ()
+function _split_params(x, uncertain::Tuple{Any, Vararg}, o = 0)
+    n = length(first(uncertain).param_priors)
+    return (x[(o + 1):(o + n)], _split_params(x, Base.tail(uncertain), o + n)...)
 end
 
-# `x` cut into pieces as long as those of `θs`.
-function _split_like(x, θs)
-    ends = cumsum(length.(θs))
-    return [x[(e - length(θ) + 1):e] for (θ, e) in zip(θs, ends)]
+# Recursion over the tuples keeps every type known to the compiler.
+_composite_pmf(::Tuple{}, ::Tuple{}, pmf) = pmf
+function _composite_pmf(uncertain::Tuple, θs::Tuple, pmf)
+    ud = first(uncertain)
+    θ = first(θs)
+    # A tuple of known length keeps the constructor's return type known.
+    args = ntuple(i -> θ[i], Val(length(ud.param_priors)))
+    delay = discretise_ad(ud.constructor(args...), Int(ud.max))
+    return _composite_pmf(
+        Base.tail(uncertain), Base.tail(θs), convolve_pmfs(pmf, delay)
+    )
 end
 
 # Evaluates `f` with one dual per delay parameter, so that discretisation
@@ -1613,10 +1284,11 @@ function _pmf_chain_rule(
     if entry === nothing || entry.x != x || entry.post !== post ||
             length(entry.uncertain) != length(uncertain) ||
             !all(entry.uncertain .=== uncertain)
-        entry = _pmf_cache_entry(f, x, copy(uncertain), post)
+        entry = _pmf_cache_entry(f, x, uncertain, post)
         cache[fixed_pmf] = entry
     end
-    return _with_model_partials(entry.values, entry.jacobian, θ)
+    # The cache holds untyped entries, so the result type is asserted.
+    return _with_model_partials(entry.values, entry.jacobian, θ)::Vector{eltype(θ)}
 end
 
 function _pmf_cache_entry(f, x, uncertain, post)
@@ -1657,6 +1329,7 @@ end
 # parameter bounds separately from the prior, so a truncated prior counts
 # with the mean of the distribution it truncates.
 _delay_mean(d::Distribution) = mean(d)
+_delay_mean(d::BoundedDelay) = mean(d.dist)
 _delay_mean(d::NonParametricDist) = sum((0:(length(d.pmf) - 1)) .* d.pmf)
 _delay_mean(d::UncertainDistribution) = mean(
     d.constructor(
@@ -1686,20 +1359,14 @@ function _extract_uncertain(d)
     return UncertainDistribution[]
 end
 
+# Reports summed over each window that ends on a day with `accumulate` false,
+# placed on that day, with zero on the days that accumulate.
 function _apply_accumulation(
         expected::AbstractVector, accumulate::AbstractVector{Bool}, n::Int
     )
-    buf = zero(eltype(expected))
-    return [
-        begin
-            buf = buf + expected[t]
-            if !accumulate[t]
-                out = buf
-                buf = zero(eltype(expected))
-                out
-            else
-                zero(eltype(expected))
-            end
-        end for t in 1:n
-    ]
+    ends = findall(!, accumulate[1:n])
+    day = fill(length(ends) + 1, n)
+    day[ends] = eachindex(ends)
+    sums = window_sums(expected[1:n], ends)
+    return vcat(sums, zero(eltype(sums)))[day]
 end

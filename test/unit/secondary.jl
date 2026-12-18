@@ -45,7 +45,7 @@ end
 @testitem "calculate_secondary recursion (incidence vs prevalence)" setup = [TestSetup] begin
     scaled = fill(5.0, 15)
     pmf = [0.2, 0.5, 0.3]
-    conv = EpiNow2.convolve(scaled, pmf)
+    conv = EpiNow2.Convolution(pmf)(scaled)
 
     # incidence: expected == convolved primary (up to the 1e-6 floor)
     inc = EpiNow2.calculate_secondary(scaled, conv, false, true, true, false, false)
@@ -67,9 +67,8 @@ end
         prim; delays = delay_opts(LogNormal(1.5, 0.5)),
         secondary = secondary_opts(prevalence), frac = 0.3
     )
-    # For constant admissions, occupancy (a stock) reaches a bounded steady state.
-    # The former bug returned cumsum(convolve(...)), which grows ~ frac*primary*t
-    # (into the hundreds-to-thousands by day 60).
+    # For constant admissions, occupancy (a stock) reaches a bounded steady
+    # state rather than growing with the cumulative outflow.
     tail = mean(sp.secondary[(n - 9):n])
     early = mean(sp.secondary[div(n, 2):(div(n, 2) + 9)])
     @test tail < 600                      # nowhere near the runaway cumulative-outflow level
@@ -169,4 +168,20 @@ end
     @test_throws ArgumentError simulate_infections(
         R; generation_time = gt_opts(uncertain)
     )
+end
+
+@testitem "calculate_secondary floors after each term as R does" setup = [TestSetup] begin
+    # Each step adds `eps` to the carried stock before the two terms.
+    eps = 1.0e-6
+    prev = EpiNow2.calculate_secondary(
+        [5.0, 0.0, 3.0], [0.0, 2.0, 0.0], true, true, false, true, true;
+        eps = eps
+    )
+    @test prev ≈ [5.0 + eps, 3.0 + 2eps, 6.0 + 3eps]
+    # An outflow above the stock is floored before the current term is
+    # added, so the floor does not act on the sum.
+    prev = EpiNow2.calculate_secondary(
+        [0.0, 4.0], [0.0, 10.0], true, true, false, true, true; eps = eps
+    )
+    @test prev[2] ≈ eps + 4.0
 end

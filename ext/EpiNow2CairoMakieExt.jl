@@ -7,7 +7,7 @@ using Distributions
 using Statistics
 
 using EpiNow2
-using EpiNow2: _dist_family, _convolve_pmfs,
+using EpiNow2: _dist_family, convolve_pmfs,
     EstimateInfectionsResult, EpinowResult, EpiData
 
 # ── Comma-formatted tick labels ──────────────────────────────────────────
@@ -93,7 +93,7 @@ function CairoMakie.Makie.plot(d::CompositeDelay; n_samples::Int = 50)
             end
         end
         ok || continue
-        conv = reduce(_convolve_pmfs, pmfs)
+        conv = reduce(convolve_pmfs, pmfs)
         stairs!(
             ax, -0.5:(length(conv) - 0.5), vcat(conv, [0.0]);
             color = (:steelblue, 0.15), linewidth = 1, step = :post
@@ -246,6 +246,14 @@ function EpiNow2.report_plots(
     end
 
     return plots
+end
+
+# Used by `epinow(output = [:plots, ...])` to save the plots with the results.
+function EpiNow2._save_plots(plots::Dict{Symbol, <:Figure}, folder::String)
+    for (name, fig) in plots
+        save(joinpath(folder, "$name.png"), fig)
+    end
+    return
 end
 
 EpiNow2.report_plots(result::EpinowResult; kwargs...) =
