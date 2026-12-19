@@ -706,14 +706,16 @@ Base.@kwdef struct InferenceOpts
     target_acceptance::Float64 = 0.9
     max_treedepth::Int = 12
     progress::Bool = true
-    adtype::ADTypes.AbstractADType = ADTypes.AutoForwardDiff()
+    adtype::ADTypes.AbstractADType = AutoEnzyme(;
+        mode = Enzyme.set_runtime_activity(Enzyme.Reverse)
+    )
 end
 
 """
     inference_opts(; sampler = nuts, samples = 2000, warmup = 500, chains = 4,
                    seed = nothing, target_acceptance = 0.9,
                    max_treedepth = 12, progress = true,
-                   adtype = AutoForwardDiff())
+                   adtype = AutoEnzyme(mode = set_runtime_activity(Reverse)))
 
 Options for the Turing.jl inference backend, in place of EpiNow2's
 `stan_opts()`.
@@ -731,15 +733,14 @@ Options for the Turing.jl inference backend, in place of EpiNow2's
 - `max_treedepth`: maximum tree depth of NUTS (default 12).
 - `progress`: show a progress bar (default `true`).
 - `adtype`: automatic differentiation backend used by NUTS, any
-  `ADTypes.AbstractADType`. The default `AutoForwardDiff()` is the fastest
-  for the parameter dimensions typical of EpiNow2 models. `AutoEnzyme(mode =
-  set_runtime_activity(Reverse))` is faster above about
-  50 parameters (about 200 days of data). Without a
-  `chunksize`, it differentiates all parameters in one pass, or in equal
-  chunks of at most 64 parameters for larger models.
+  `ADTypes.AbstractADType`. The default is `AutoEnzyme(mode =
+  set_runtime_activity(Reverse))`, which scales best with the length of the
+  data. `AutoForwardDiff()` is an option and can be faster for small
+  models (a few dozen parameters). Without a `chunksize`, it differentiates
+  all parameters in one pass, or in equal chunks of at most 64 parameters
+  for larger models. `AutoMooncake()` is also supported.
   `AutoReverseDiff(compile = true)` can fail with a `DomainError` when
-  sampling moves outside the domain recorded on its tape. `AutoMooncake()`
-  is also supported.
+  sampling moves outside the domain recorded on its tape.
 
 # Returns
 An `InferenceOpts` object.
