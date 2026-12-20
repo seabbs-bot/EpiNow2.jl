@@ -32,12 +32,12 @@ reason.
 
 | R function                | .jl status     | Ref commit | Notes |
 |---------------------------|----------------|------------|-------|
-| `epinow()`                | ✅ matched     | 115424bc   | v1.8 S3 args parity via inner `EstimateInfectionsResult.args`. `target_date::Date` extends the forecast horizon (#1433, #1525). |
+| `epinow()`                | ✅ matched     | 115424bc   | v1.8 S3 args parity via inner `EstimateInfectionsResult.args`. `target_date::Date` extends the forecast horizon (#1433, #1525). `output`, `plot_args`, `return_output` and `logs` as in R. Results are saved in `<target_folder>/<target_date>` with an optional `latest` copy. `:fit` saves the scalar posterior draws as CSV (R saves an RDS of the Stan fit), unknown `output` names are an error, and `id` is not supported. |
 | `estimate_infections()`   | ✅ matched     | 8454b076   | v1.8 S3 args parity (`result.args :: EstimateInfectionsArgs`). v1.8 adjusted-vs-unadjusted Rt outputs split (`result.rt` is depletion-adjusted; `result.rt_unadjusted` is the transmission Rt). |
 | `estimate_secondary()`    | ✅ matched     | 8454b076   | v1.8 S3 args parity (`result.args :: EstimateSecondaryArgs`). |
 | `estimate_truncation()`   | ⚠️ partial     | 115424bc   | `obs` (family, dispersion prior with φ = 1/od², likelihood switch), `noise` prior and any parametric delay family (#1340). Nonparametric (Dirichlet) truncation from #1338 not ported; `return_likelihood` not exposed. |
 | `estimate_dist()`         | ✅ matched     | 8454b076   | Censored MCMC fit via `CensoredDistributions.double_interval_censored` + Turing/NUTS. Lognormal/gamma/normal/exp/weibull families; uniform and expgrowth primary windows. |
-| `regional_epinow()`       | ✅ matched     | 8454b076   | |
+| `regional_epinow()`       | ✅ matched     | 8454b076   | `output`, `return_output`, `summary_args`, `logs` and `target_date` as in R. `timings` is a `DataFrame`. `non_zero_points` defaults to 7 (R 2). |
 | `forecast_infections()`   | ✅ matched     | 8454b076   | |
 | `forecast_secondary()`    | ✅ matched     | 8454b076   | |
 | `simulate_infections()`   | ✅ matched     | 8454b076   | |
@@ -55,7 +55,7 @@ reason.
 | `gp_opts()`                   | ✅ matched     | 115424bc   | `basis_prop` and `boundary_scale` default to `nothing` and are chosen from the lengthscale prior quantiles (#1562, #1625); lengthscale rescaled by `max(n - 1, 1)`; post-fit lengthscale range warning. `gp = nothing` switches the GP off. |
 | `obs_opts()`                  | ✅ matched     | 8454b076   | |
 | `backcalc_opts()`             | ✅ matched     | 557bbe08   | Fitting with `use_rt = false` follows R's `create_shifted_cases()` prior, seeding period and `rt_window` smoothing. Checked against R by `test6` in `test/validate_against_r.jl`. |
-| `forecast_opts()`             | ✅ matched     | 8454b076   | |
+| `forecast_opts()`             | ✅ matched     | 8454b076   | `accumulate` supported, with the period detected from the data when not set. |
 | `secondary_opts()`            | ✅ matched     | 8454b076   | |
 | `inference_opts()`            | N/A (Julia)    | 115424bc   | Julia analogue of `stan_*_opts`. Defaults follow `stan_sampling_opts()`: warmup 500 (#1480), `samples` is the total across chains, and chains start `R_mean` from a draw of the Rt prior (#1479). |
 | `stan_opts()` / `stan_*_opts()` | N/A          | —          | Stan-specific; `.jl` uses `inference_opts()`. |
@@ -102,6 +102,9 @@ reason.
 | `summary()` S3 methods    | ⚠️ partial      | 8454b076   | v1.8 `epinowfit` S3 class with `$fit`/`$args`/`$observations` not mirrored. |
 | `calc_CrI()`, `calc_CrIs()`, `calc_summary_measures()`, `calc_summary_stats()` | ✅ matched | 8454b076 | Long-format DataFrame helpers compatible with `get_samples()` output. |
 | `make_conf()`             | N/A             | —          | R-output-formatting helper. |
+| `report_summary()`        | ✅ matched      | 8454b076   | `return_numeric` adds flat numeric columns instead of a list column. |
+| `regional_summary()`      | ⚠️ partial      | 8454b076   | Tables and CSV files match. No plots (`plot`, `max_plot`, `all_regions`). `Expected change in reports` is a string, not an ordered factor. |
+| `regional_runtimes()`     | ✅ matched      | 8454b076   | Times are seconds in a `time` column. |
 
 ## Plotting
 
@@ -122,8 +125,8 @@ reason.
 | `bootstrapped_dist_fit()` | ✅ matched     | 8454b076   | |
 | `dist_fit()`              | ⚠️ partial     | 8454b076   | Internal helper; subset surfaced via `estimate_dist()`. |
 | `add_breakpoints()`       | ✅ matched     | 8454b076   | |
-| `filter_leading_zeros()`  | ✅ matched     | 8454b076   | `by =` group argument not yet supported. |
-| `fill_missing()`          | ✅ matched     | 8454b076   | Supports `:ignore`/`:accumulate`/`:zero` for both missing dates and observations, plus `initial_accumulate` with auto-detection. |
+| `filter_leading_zeros()`  | ✅ matched     | 8454b076   | `by` is only checked for existence and the cut-off is global, as in R. |
+| `fill_missing()`          | ✅ matched     | 8454b076   | Supports `:ignore`/`:accumulate`/`:zero` for both missing dates and observations, plus `initial_accumulate` with auto-detection and `by` for grouped data. R's warning and dropping of an unaccumulated first row when only some dates accumulate is not ported. |
 | `convert_to_logmean()`, `convert_to_logsd()` | ✅ matched | 8454b076 | |
 | `opts_list()`             | ✅ matched     | 8454b076   | |
 

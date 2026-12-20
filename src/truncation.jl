@@ -114,18 +114,22 @@ function estimate_truncation(
         ArgumentError("Only one uncertain truncation distribution is supported")
     )
     trunc = isempty(trunc_uncertain) ? nothing : only(trunc_uncertain)
-    trunc_fixed_pmf = _fixed_pmf(truncation.dist)
-    max_trunc = length(trunc_fixed_pmf) - 1 +
+    max_trunc = length(_fixed_pmf(truncation.dist)) - 1 +
         (isnothing(trunc) ? 0 : Int(trunc.max) - 1)
 
     obs_matrix, obs_dist = _truncation_obs(sorted_snaps, max_trunc)
+    delay = UncertainDelays(
+        truncation.dist, truncation.weight_prior ? size(obs_matrix, 1) : 1.0
+    )
+    days, shifted, counts = _truncation_index(
+        obs_matrix, obs_dist, max_trunc, obs.likelihood
+    )
 
     verbose && @info "Estimating truncation..." n_snapshots = length(data) max_trunc
 
     model = truncation_model(
-        obs_matrix, obs_dist, trunc, trunc_fixed_pmf,
-        obs.family, obs.dispersion, noise, obs.likelihood,
-        truncation.weight_prior ? Float64(size(obs_matrix, 1)) : 1.0
+        obs_matrix[:, end], counts, days, shifted, delay,
+        obs.family, obs.dispersion, noise
     )
 
     metadata = TruncationMetadata(
@@ -168,6 +172,26 @@ function _truncation_obs(sorted_snaps, max_trunc::Int)
     n_missing_first = n_times - count(>=(common_start), sorted_snaps[1].date)
     obs_start = max(n_times - max_trunc - n_missing_first + 1, 1)
     return obs_matrix[obs_start:end, :], obs_dist
+end
+
+# The observations of the earlier snapshots that enter the likelihood,
+# stacked, with the day of the last snapshot each maps to and the day that is
+# as far from its end as the observation is from the end of its snapshot.
+# Only the last `max_trunc + 1` days of a snapshot are truncated. None enter
+# when `likelihood` is false.
+function _truncation_index(obs, obs_dist, max_trunc::Int, likelihood::Bool)
+    n_times = size(obs, 1)
+    days = Int[]
+    shifted = Int[]
+    counts = Int[]
+    for i in 1:(likelihood ? size(obs, 2) - 1 : 0)
+        end_t = n_times - obs_dist[i]
+        rows = max(1, end_t - max_trunc):end_t
+        append!(days, rows)
+        append!(shifted, rows .+ obs_dist[i])
+        append!(counts, round.(Int, obs[rows, i]))
+    end
+    return days, shifted, ObsData(counts)
 end
 
 # The fitted truncation: the uncertain part at its posterior mean

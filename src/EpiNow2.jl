@@ -24,17 +24,24 @@ summary(result)
 """
 module EpiNow2
 
-using ADTypes: ADTypes, AutoForwardDiff, AutoMooncake, AutoReverseDiff
+using ADTypes: ADTypes, AutoEnzyme, AutoForwardDiff, AutoMooncake,
+    AutoReverseDiff
 using CSV: CSV
+using ComposableRecurrences: ComposableRecurrences, Convolution, Depletion,
+    Pressure, Recurrence, TimeVarying, Transform, delay_masses,
+    exponential_history, growth, growth_gain, pressure, window_sums
 using CensoredDistributions: CensoredDistributions, double_interval_censored,
     ExponentiallyTilted
 using DataFrames: DataFrames, DataFrame, Not, combine, groupby, innerjoin,
     insertcols!, nrow, select
 using Dates: Dates, Date, Day
+using Base: CoreLogging
+using Base.CoreLogging: AbstractLogger
 using Distributions: Distributions, Beta, Dirac, Dirichlet, Distribution,
     Exponential, Gamma, LogNormal, NegativeBinomial, Normal, Poisson,
     Truncated, Uniform, Weibull, cdf, fit, logpdf, params, scale, shape,
     truncated
+using Enzyme: Enzyme
 using FlexiChains: FlexiChains, VNChain
 using ForwardDiff: ForwardDiff
 using LinearAlgebra: LinearAlgebra
@@ -42,27 +49,30 @@ using Mooncake: Mooncake
 using PrecompileTools: @compile_workload, @setup_workload
 using Random: Random
 using ReverseDiff: ReverseDiff
-using SpecialFunctions: besseli, digamma, erfc, loggamma
+using SpecialFunctions: besselix, digamma, loggamma
 using Statistics: Statistics, mean, median, quantile, std
 using Turing: Turing, @model, @varname, InitFromParams, InitFromPrior,
     MCMCThreads, NUTS, filldist
 
 # ── AD backends (re-exported from ADTypes for convenience in inference_opts) ─
-export AutoForwardDiff, AutoReverseDiff, AutoMooncake
+export AutoEnzyme, AutoForwardDiff, AutoReverseDiff, AutoMooncake
 
 # ── Distribution system ────────────────────────────────────────────────
 export NonParametricDist, UncertainDistribution, DelayDistribution,
-    CompositeDelay
+    BoundedDelay, CompositeDelay
 export discretise, convolve_pmfs
+export get_pmf, get_distribution, bound_dist, fix_parameters, collapse,
+    is_constrained
 
 # ── Enums ──────────────────────────────────────────────────────────────
-export GPKernel, matern, se, periodic
+export GPKernel, matern, se, ou, periodic
 export ObsFamily, negbin, poisson
 export ForecastMode, latest, project, estimate
 export GPTarget, gp_Rt, gp_R0
 export PopPeriod, pop_forecast, pop_all
+export GrowthMethod, growth_infections, growth_infectiousness
 export BackcalcPrior, bc_infections, bc_none, bc_growth_rate
-export InferenceSampler, nuts
+export InferenceSampler, nuts, vb, laplace
 export SecondaryType, incidence, prevalence
 
 # ── Options ─────────────────────────────────────────────────────────────
@@ -83,7 +93,7 @@ export get_samples, get_predictions, get_parameters, get_imputed_reports
 export R_to_growth, growth_to_R, map_prob_change, prob_decrease,
     simulate_infections, forecast_infections, opts_list,
     estimate_dist, bootstrapped_dist_fit,
-    get_regional_results,
+    get_regional_results, regional_summary, regional_runtimes, report_summary,
     convert_to_logmean, convert_to_logsd,
     add_breakpoints, filter_leading_zeros, fill_missing,
     calc_CrI, calc_CrIs, calc_summary_stats, calc_summary_measures
@@ -178,6 +188,8 @@ export report_plots, plot_summary
 # is baked into the precompile cache. Without this, the first user-facing
 # `epinow()` / `estimate_infections()` call in a fresh session pays ~30-60 s
 # of JIT before any sampling starts.
+# ForwardDiff is used here because Enzyme's compiled thunks cannot be cached
+# in the package image (a gradient taken from a cached thunk segfaults).
 @setup_workload begin
     workload_data = example_confirmed()[1:30, :]
     workload_gt = gt_opts(example_generation_time())
@@ -191,7 +203,8 @@ export report_plots, plot_summary
             rt = rt_opts(rw = 7),
             gp = nothing,
             inference = inference_opts(
-                samples = 5, warmup = 5, chains = 1, progress = false
+                samples = 5, warmup = 5, chains = 1, progress = false,
+                adtype = AutoForwardDiff()
             ),
             verbose = false,
         )
@@ -204,7 +217,8 @@ export report_plots, plot_summary
             generation_time = workload_gt,
             delays = workload_delays,
             inference = inference_opts(
-                samples = 5, warmup = 5, chains = 1, progress = false
+                samples = 5, warmup = 5, chains = 1, progress = false,
+                adtype = AutoForwardDiff()
             ),
             verbose = false,
         )

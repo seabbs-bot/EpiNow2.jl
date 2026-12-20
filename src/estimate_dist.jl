@@ -193,10 +193,8 @@ end
     base = constructor(params...)
     for i in eachindex(delay_lwr)
         cens = double_interval_censored(
-            base;
-            primary_event = _make_primary_event(
-                primary, pwindow[i], primary_params
-            ),
+            base,
+            _make_primary_event(primary, pwindow[i], primary_params);
             upper = obs_time[i],
             interval = 1.0,
         )
