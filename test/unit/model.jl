@@ -151,7 +151,7 @@ end
     basis = randn(total_times - 3, n_basis)
     design = EpiNow2._rt_design(basis, true, total_times, n_observed, 0, bps)
     @test design.gp * coefficients ≈ hold(basis * coefficients)
-    @test isnothing(design.bp)
+    @test size(design.bp) == (total_times, 0)
 end
 
 @testitem "the Poisson likelihood returns NaN rather than failing on a NaN mean" setup = [TestSetup] begin
@@ -326,4 +326,49 @@ end
     @test EpiNow2.gp_basis_settings(gp_opts(kernel = ou), 59) ==
         EpiNow2.gp_basis_settings(gp_opts(matern_order = 0.5), 59)
     @test_throws ArgumentError EpiNow2.gp_basis_settings(gp_opts(), 1)
+end
+
+@testitem "ForwardDiff gradients match finite differences for each latent and observation piece" setup = [TestSetup] begin
+    using ADTypes, ForwardDiff
+    DPPL = EpiNow2.Turing.DynamicPPL
+    LDP = DPPL.LogDensityProblems
+    data = _test_data()
+    data.accumulate = repeat([true, false], 15)
+    lognormal = UncertainDistribution(
+        (μ, σ) -> LogNormal(μ, σ),
+        [Normal(0.5, 0.2), truncated(Normal(0.3, 0.1); lower = 0.01)], 10.0
+    )
+    build(; rt = rt_opts(), obs = obs_opts(), gp = gp_opts(), d = data) =
+        EpiNow2.assemble_model(
+        EpiNow2.EpiData(d);
+        generation_time = gt_opts(Gamma(2.0, 2.0)),
+        delays = delay_opts(lognormal), truncation = trunc_opts(lognormal),
+        rt = rt, backcalc = backcalc_opts(), gp = gp, obs = obs,
+        forecast = forecast_opts(horizon = 7)
+    ).model
+    models = (
+        build(), build(; d = _test_data()),
+        build(; rt = rt_opts(pop = 1.0e4, pop_period = pop_forecast)),
+        build(; rt = rt_opts(use_rt = false)),
+        build(; rt = rt_opts(use_rt = false), gp = nothing),
+        build(; obs = obs_opts(family = poisson, week_effect = false)),
+        build(; rt = rt_opts(rw = 7), gp = nothing),
+    )
+    for model in models
+        ldf(ad) = DPPL.LogDensityFunction(
+            model, DPPL.getlogjoint_internal, DPPL.LinkAll(); adtype = ad
+        )
+        # Chunks of four, so that the reverse pass serves several chunks.
+        forward = ldf(AutoForwardDiff(; chunksize = 4))
+        n = LDP.dimension(forward)
+        θ = fill(0.1, n)
+        lp, g = LDP.logdensity_and_gradient(forward, θ)
+        @test lp ≈ LDP.logdensity(forward, θ)
+        h = 1.0e-6
+        finite = map(1:n) do i
+            e = h .* (1:n .== i)
+            (LDP.logdensity(forward, θ .+ e) - LDP.logdensity(forward, θ .- e)) / 2h
+        end
+        @test isapprox(g, finite; rtol = 1.0e-5)
+    end
 end

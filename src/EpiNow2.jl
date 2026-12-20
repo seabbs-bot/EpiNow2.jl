@@ -29,7 +29,7 @@ using ADTypes: ADTypes, AutoEnzyme, AutoForwardDiff, AutoMooncake,
 using CSV: CSV
 using ComposableRecurrences: ComposableRecurrences, Convolution, Depletion,
     Pressure, Recurrence, TimeVarying, Transform, delay_masses,
-    exponential_history, growth, growth_gain, window_sums
+    exponential_history, growth, growth_gain, pressure, window_sums
 using CensoredDistributions: CensoredDistributions, double_interval_censored,
     ExponentiallyTilted
 using DataFrames: DataFrames, DataFrame, Not, combine, groupby, innerjoin,

@@ -62,7 +62,7 @@ end
         pmf(x) = EpiNow2.discretise_ad(family(x...), max_delay)
         function reference_pmf(x)
             cd = EpiNow2.CensoredDistributions.double_interval_censored(
-                family(x...); interval = 1, upper = max_delay
+                family(x...), Uniform(0, 1); interval = 1, upper = max_delay
             )
             reference = [exp(logpdf(cd, k)) for k in 0:(max_delay - 1)]
             return reference ./ sum(reference)
