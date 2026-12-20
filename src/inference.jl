@@ -168,7 +168,15 @@ function _unconstrained_init(model)
     return collect(Turing.DynamicPPL.link(vi, model)[:])
 end
 
+# AdvancedVI's Enzyme path fails to compile on this model (an
+# `EnzymeInternalError`), so a variational fit differentiates with
+# ForwardDiff when the Enzyme default is set.
+_vi_adtype(adtype, model) = adtype
+_vi_adtype(::ADTypes.AutoEnzyme, model) =
+    _resolve_adtype(ADTypes.AutoForwardDiff(), model)
+
 function _vb_draws(model, opts, adtype)
+    adtype = _vi_adtype(adtype, model)
     location = _unconstrained_init(model)
     family(rng, ldf; kwargs...) =
         Turing.q_meanfield_gaussian(rng, ldf; location, kwargs...)
